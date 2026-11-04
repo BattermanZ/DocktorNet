@@ -393,29 +393,29 @@ pub async fn park_npm_host(
     tx.commit().await
 }
 
-/// Return every `(service_id, record_id)` Cloudflare mapping for the given
-/// services, ordered by `service_id`.  Used to capture DNS record ids for
+/// Return every `(service_id, record_id, zone_id)` Cloudflare mapping for the
+/// given services, ordered by `service_id`.  Used to capture DNS record ids for
 /// services about to leave a snapshot, before `upsert_snapshot`'s cascade
 /// deletes the `cf_dns_records` rows.
 pub async fn get_cf_records_for_services(
     pool: &Pool<Sqlite>,
     service_ids: &[String],
-) -> sqlx::Result<Vec<(String, String)>> {
+) -> sqlx::Result<Vec<(String, String, String)>> {
     if service_ids.is_empty() {
         return Ok(Vec::new());
     }
     // Chunk to stay under SQLite's bind-parameter limit, then re-sort to
     // restore the overall `ORDER BY service_id`.
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(String, String, String)> = Vec::new();
     for chunk in service_ids.chunks(MAX_BIND_PARAMS) {
         let placeholders = std::iter::repeat_n("?", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT service_id, record_id FROM cf_dns_records \
+            "SELECT service_id, record_id, {CF_ZONE_ID} FROM cf_dns_records \
              WHERE service_id IN ({placeholders})"
         );
-        let mut q = sqlx::query_as::<_, (String, String)>(&sql);
+        let mut q = sqlx::query_as::<_, (String, String, String)>(&sql);
         for id in chunk {
             q = q.bind(id);
         }
@@ -432,48 +432,54 @@ pub async fn add_pending_cf_removal(
     pool: &Pool<Sqlite>,
     service_id: &str,
     record_id: &str,
+    zone_id: &str,
     last_seen: i64,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        r#"INSERT INTO pending_cf_removals (service_id, record_id, last_seen)
-           VALUES (?, ?, ?)
+        r#"INSERT INTO pending_cf_removals (service_id, record_id, zone_id, last_seen)
+           VALUES (?, ?, ?, ?)
            ON CONFLICT(service_id) DO UPDATE SET
              record_id = excluded.record_id,
+             zone_id = excluded.zone_id,
              last_seen = excluded.last_seen"#,
     )
     .bind(service_id)
     .bind(record_id)
+    .bind(zone_id)
     .bind(last_seen)
     .execute(pool)
     .await?;
     Ok(())
 }
 
+/// Every pending Cloudflare removal as `(service_id, record_id, zone_id,
+/// last_seen)`, ordered by `service_id`.
 pub async fn list_pending_cf_removals(
     db: impl SqliteExecutor<'_>,
-) -> sqlx::Result<Vec<(String, String, i64)>> {
-    sqlx::query_as(
-        "SELECT service_id, record_id, last_seen FROM pending_cf_removals \
-         ORDER BY service_id",
-    )
+) -> sqlx::Result<Vec<(String, String, String, i64)>> {
+    sqlx::query_as(&format!(
+        "SELECT service_id, record_id, {CF_ZONE_ID}, last_seen FROM pending_cf_removals \
+         ORDER BY service_id"
+    ))
     .fetch_all(db)
     .await
 }
 
-/// Return the Cloudflare `record_id` recorded in `pending_cf_removals` for a
-/// single service, if any.  The counterpart to
+/// Return the Cloudflare `(record_id, zone_id)` recorded in
+/// `pending_cf_removals` for a single service, if any.  The counterpart to
 /// `get_pending_npm_removals_for_service`: when a service reappears within the
 /// grace period this restores the `cf_dns_records` mapping so reconcile updates
 /// the existing DNS record instead of creating a duplicate.
 pub async fn get_pending_cf_removal(
     pool: &Pool<Sqlite>,
     service_id: &str,
-) -> sqlx::Result<Option<String>> {
-    sqlx::query_as("SELECT record_id FROM pending_cf_removals WHERE service_id = ?")
-        .bind(service_id)
-        .fetch_optional(pool)
-        .await
-        .map(|row| row.map(|(record_id,)| record_id))
+) -> sqlx::Result<Option<(String, String)>> {
+    sqlx::query_as(&format!(
+        "SELECT record_id, {CF_ZONE_ID} FROM pending_cf_removals WHERE service_id = ?"
+    ))
+    .bind(service_id)
+    .fetch_optional(pool)
+    .await
 }
 
 pub async fn delete_pending_cf_removal(pool: &Pool<Sqlite>, service_id: &str) -> sqlx::Result<()> {
@@ -560,42 +566,71 @@ pub async fn delete_gatus_classification(
     Ok(())
 }
 
+/// A Cloudflare zone ID as stored. A row the startup fill has not reached
+/// reads as the empty ID, which is no managed zone, so nothing writes to it.
+const CF_ZONE_ID: &str = "COALESCE(zone_id, '')";
+
+/// The `(record_id, zone_id)` a service owns in Cloudflare, if any.
 pub async fn get_cf_dns_record(
     pool: &Pool<Sqlite>,
     service_id: &str,
-) -> sqlx::Result<Option<String>> {
-    sqlx::query_as("SELECT record_id FROM cf_dns_records WHERE service_id = ?")
-        .bind(service_id)
-        .fetch_optional(pool)
-        .await
-        .map(|row| row.map(|(record_id,)| record_id))
+) -> sqlx::Result<Option<(String, String)>> {
+    sqlx::query_as(&format!(
+        "SELECT record_id, {CF_ZONE_ID} FROM cf_dns_records WHERE service_id = ?"
+    ))
+    .bind(service_id)
+    .fetch_optional(pool)
+    .await
 }
 
-/// Every `(service_id, record_id)` ownership mapping, ordered by `service_id`.
+/// Every `(service_id, record_id, zone_id)` ownership mapping, ordered by
+/// `service_id`.
 pub async fn list_cf_dns_records(
     db: impl SqliteExecutor<'_>,
-) -> sqlx::Result<Vec<(String, String)>> {
-    sqlx::query_as("SELECT service_id, record_id FROM cf_dns_records ORDER BY service_id")
-        .fetch_all(db)
-        .await
+) -> sqlx::Result<Vec<(String, String, String)>> {
+    sqlx::query_as(&format!(
+        "SELECT service_id, record_id, {CF_ZONE_ID} FROM cf_dns_records ORDER BY service_id"
+    ))
+    .fetch_all(db)
+    .await
 }
 
 pub async fn set_cf_dns_record(
     pool: &Pool<Sqlite>,
     service_id: &str,
     record_id: &str,
+    zone_id: &str,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        r#"INSERT INTO cf_dns_records (service_id, record_id)
-           VALUES (?, ?)
+        r#"INSERT INTO cf_dns_records (service_id, record_id, zone_id)
+           VALUES (?, ?, ?)
            ON CONFLICT(service_id) DO UPDATE SET
-             record_id = excluded.record_id"#,
+             record_id = excluded.record_id,
+             zone_id = excluded.zone_id"#,
     )
     .bind(service_id)
     .bind(record_id)
+    .bind(zone_id)
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Give every Cloudflare mapping and pending removal stored before zones were
+/// recorded the default zone, `zone_id`, the only zone there was. Rows that
+/// already carry a zone keep it. The server runs this at startup, since the
+/// default zone comes from its configuration.
+pub async fn fill_cf_zone_ids(pool: &Pool<Sqlite>, zone_id: &str) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    for table in ["cf_dns_records", "pending_cf_removals"] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET zone_id = ? WHERE zone_id IS NULL"
+        ))
+        .bind(zone_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
 }
 
 pub async fn delete_cf_dns_record(pool: &Pool<Sqlite>, service_id: &str) -> sqlx::Result<()> {
@@ -1432,10 +1467,12 @@ mod tests {
         )
         .await
         .unwrap();
-        set_cf_dns_record(&p, "m1/app", "abc").await.unwrap();
+        set_cf_dns_record(&p, "m1/app", "abc", "zone-a")
+            .await
+            .unwrap();
         assert_eq!(
             get_cf_dns_record(&p, "m1/app").await.unwrap(),
-            Some("abc".to_string())
+            Some(("abc".to_string(), "zone-a".to_string()))
         );
         delete_cf_dns_record(&p, "m1/app").await.unwrap();
         assert_eq!(get_cf_dns_record(&p, "m1/app").await.unwrap(), None);
@@ -1457,14 +1494,25 @@ mod tests {
         )
         .await
         .unwrap();
-        set_cf_dns_record(&p, "m1/a", "rec-a").await.unwrap();
-        set_cf_dns_record(&p, "m1/b", "rec-b").await.unwrap();
+        set_cf_dns_record(&p, "m1/a", "rec-a", "zone-a")
+            .await
+            .unwrap();
+        set_cf_dns_record(&p, "m1/b", "rec-b", "zone-b")
+            .await
+            .unwrap();
 
         // Only the requested services are returned.
         let records = get_cf_records_for_services(&p, &["m1/a".to_string()])
             .await
             .unwrap();
-        assert_eq!(records, vec![("m1/a".to_string(), "rec-a".to_string())]);
+        assert_eq!(
+            records,
+            vec![(
+                "m1/a".to_string(),
+                "rec-a".to_string(),
+                "zone-a".to_string()
+            )]
+        );
 
         // Empty input short-circuits to an empty result.
         assert!(
@@ -1479,10 +1527,10 @@ mod tests {
     async fn pending_cf_removals_round_trip() {
         let p = pool().await;
         // No FK to services: pending rows must survive after the service is gone.
-        add_pending_cf_removal(&p, "m1/a", "rec-a", 100)
+        add_pending_cf_removal(&p, "m1/a", "rec-a", "zone-a", 100)
             .await
             .unwrap();
-        add_pending_cf_removal(&p, "m1/b", "rec-b", 150)
+        add_pending_cf_removal(&p, "m1/b", "rec-b", "zone-b", 150)
             .await
             .unwrap();
 
@@ -1490,20 +1538,40 @@ mod tests {
         assert_eq!(
             pending,
             vec![
-                ("m1/a".to_string(), "rec-a".to_string(), 100),
-                ("m1/b".to_string(), "rec-b".to_string(), 150),
+                (
+                    "m1/a".to_string(),
+                    "rec-a".to_string(),
+                    "zone-a".to_string(),
+                    100
+                ),
+                (
+                    "m1/b".to_string(),
+                    "rec-b".to_string(),
+                    "zone-b".to_string(),
+                    150
+                ),
             ]
         );
 
         // Re-adding the same service upserts record_id/last_seen rather than erroring.
-        add_pending_cf_removal(&p, "m1/a", "rec-a2", 200)
+        add_pending_cf_removal(&p, "m1/a", "rec-a2", "zone-c", 200)
             .await
             .unwrap();
         assert_eq!(
             list_pending_cf_removals(&p).await.unwrap(),
             vec![
-                ("m1/a".to_string(), "rec-a2".to_string(), 200),
-                ("m1/b".to_string(), "rec-b".to_string(), 150),
+                (
+                    "m1/a".to_string(),
+                    "rec-a2".to_string(),
+                    "zone-c".to_string(),
+                    200
+                ),
+                (
+                    "m1/b".to_string(),
+                    "rec-b".to_string(),
+                    "zone-b".to_string(),
+                    150
+                ),
             ]
         );
 
@@ -1511,7 +1579,76 @@ mod tests {
         delete_pending_cf_removal(&p, "m1/a").await.unwrap();
         assert_eq!(
             list_pending_cf_removals(&p).await.unwrap(),
-            vec![("m1/b".to_string(), "rec-b".to_string(), 150)]
+            vec![(
+                "m1/b".to_string(),
+                "rec-b".to_string(),
+                "zone-b".to_string(),
+                150
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_startup_fill_gives_rows_without_a_zone_the_default_zone() {
+        let p = pool().await;
+        upsert_snapshot(
+            &p,
+            &Snapshot {
+                machine_id: MachineId::new("m1").unwrap(),
+                forward_host: "10.0.0.10".into(),
+                taken_at: 100,
+                agent_version: None,
+                containers: vec![entry("old", &[]), entry("new", &[])],
+            },
+            100,
+        )
+        .await
+        .unwrap();
+        // Rows as a server before multi-zone support left them.
+        sqlx::query(
+            "INSERT INTO cf_dns_records (service_id, record_id) VALUES ('m1/old', 'rec-old');
+             INSERT INTO pending_cf_removals (service_id, record_id, last_seen)
+               VALUES ('m1/gone', 'rec-gone', 90);",
+        )
+        .execute(&p)
+        .await
+        .unwrap();
+        set_cf_dns_record(&p, "m1/new", "rec-new", "zone-b")
+            .await
+            .unwrap();
+        // Before the fill, a row without a zone reads as no managed zone.
+        assert_eq!(
+            get_cf_dns_record(&p, "m1/old").await.unwrap(),
+            Some(("rec-old".to_string(), String::new()))
+        );
+
+        fill_cf_zone_ids(&p, "zone-a").await.unwrap();
+        // A second start fills nothing more.
+        fill_cf_zone_ids(&p, "zone-z").await.unwrap();
+
+        assert_eq!(
+            list_cf_dns_records(&p).await.unwrap(),
+            vec![
+                (
+                    "m1/new".to_string(),
+                    "rec-new".to_string(),
+                    "zone-b".to_string()
+                ),
+                (
+                    "m1/old".to_string(),
+                    "rec-old".to_string(),
+                    "zone-a".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            list_pending_cf_removals(&p).await.unwrap(),
+            vec![(
+                "m1/gone".to_string(),
+                "rec-gone".to_string(),
+                "zone-a".to_string(),
+                90
+            )]
         );
     }
 

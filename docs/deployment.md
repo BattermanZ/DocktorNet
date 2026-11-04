@@ -45,7 +45,9 @@ openssl rand -hex 32
 | `DOCKTORNET_DRY_RUN` | optional (`true`) | — |
 | `DOCKTORNET_ADOPT_EXISTING` | optional (`false`); enables hostname adoption of unmarked resources, see [Ownership markers](#ownership-markers-and-adoption) | — |
 | `DOCKTORNET_NPM_*` | required | — |
-| `DOCKTORNET_CF_API_TOKEN`, `DOCKTORNET_CF_ZONE_ID` | required | — |
+| `DOCKTORNET_CF_API_TOKEN` | required; needs `Zone:Read` and `DNS:Edit` on every managed zone | — |
+| `DOCKTORNET_CF_ZONE_ID` | required; the default zone, where a record without a `docktornet.cf.dns.zone` label goes | — |
+| `DOCKTORNET_CF_EXTRA_ZONE_IDS` | optional (none); comma-separated IDs of further zones to manage, in the same Cloudflare account. See [Several Cloudflare zones](#several-cloudflare-zones) | — |
 | `DOCKTORNET_CF_API_URL` | optional (`https://api.cloudflare.com/client/v4`); the dev stack points it at its stub | — |
 | `DOCKTORNET_CADDY_ADMIN_URL` | optional; Caddy's admin API, such as `http://caddy:2019`. Unset turns the Caddy integration off. See [Caddy](#caddy) | — |
 | `DOCKTORNET_CADDY_ANCHOR_ID` | optional (`docktornet`); the `@id` of the anchor route, non-empty and without `/` | — |
@@ -54,6 +56,38 @@ openssl rand -hex 32
 | `DOCKTORNET_MACHINE_ID` | — | required; non-empty, with no `/`, whitespace or control characters. Give each agent its own: within 5 minutes of the first agent's last push, the server answers `409` to another agent pushing the same id with a different forward host |
 | `DOCKTORNET_FORWARD_HOST` | — | required |
 | `DOCKTORNET_SOCKETS` | — | required |
+
+### Several Cloudflare zones
+
+One server can manage DNS records in several zones of one Cloudflare account.
+`DOCKTORNET_CF_ZONE_ID` names the default zone, and
+`DOCKTORNET_CF_EXTRA_ZONE_IDS` lists the others, comma-separated. A container
+picks its zone by name with `docktornet.cf.dns.zone`, such as `example.org`;
+without that label its record goes in the default zone.
+
+Give the API token `Zone:Read` and `DNS:Edit` on every managed zone. At
+startup the server reads each zone's name. It refuses to start, naming the
+zone, when the token cannot read one, when a zone ID is listed twice, or when
+two IDs are zones of the same name. When Cloudflare is only out of reach, the
+server starts anyway and reads the zones again on the next DNS update.
+
+Changing a container's zone label creates its record in the new zone, then
+deletes the old one, in the same update and with no grace period. If the
+create fails, the old record stays, and the next update tries again.
+
+A zone label naming a zone the server does not manage is a label error, logged
+like any other. The `cf.dns` labels count as missing: a running container that
+has other docktornet labels loses its record in the next update, and one with
+only `cf.dns` labels leaves, so its record goes after the grace period.
+
+Taking a zone out of the configuration leaves its records alone: the server
+never creates, updates or deletes a record in a zone it does not manage, and
+`audit` lists each one it still stores under `unmanaged_zone`. A container
+still labelled for that zone gets a label error. Changing the default zone does
+the same to records stored under the old default, unless the old default is
+listed in `DOCKTORNET_CF_EXTRA_ZONE_IDS`. A service whose record is stored in
+an unmanaged zone gets no record in its new zone either: the server keeps the
+stored record as it is, so check `unmanaged_zone` before taking a zone out.
 
 ### Upgrading from a single `.env`
 
@@ -156,7 +190,8 @@ to report.
     "pending_removal": [],
     "mapped_missing": [],
     "mapped_unmarked": [],
-    "unmarked_unmapped": []
+    "unmarked_unmapped": [],
+    "unmanaged_zone": []
   },
   "caddy": {
     "marked_unmapped": [],
@@ -187,6 +222,7 @@ ran.
 | `mapped_unmarked` | A mapped resource with no marker, or a marker naming another service or index. | `service_id`, `npm_index` (NPM), and what the resource carries: `marker` (NPM) or `comment` (Cloudflare) |
 | `unmarked_unreachable` (NPM) | A proxy host with no marker and no mapping whose `forward_host:forward_port` does not take a TCP connect within 2 seconds: refused, unresolvable, unroutable or silent. At most 8 probes run at once. | `forward_host`, `forward_port` |
 | `unmarked_unmapped` (Cloudflare) | A record of any type with no marker and no mapping. It is listed without a probe, since a record does not say which port to try, so hand-made records show up here too. | `content` |
+| `unmanaged_zone` (Cloudflare) | A mapping or pending removal stored under a zone the server no longer manages. The server leaves the record alone and the audit does not look it up. | `zone_id`, `service_id`, and `pending`, true for a pending removal |
 
 The Caddy section has its own four lists. A Caddy entry's `id` is the route's
 `@id`, and `hosts` is what its host matcher holds. A marker can't be turned

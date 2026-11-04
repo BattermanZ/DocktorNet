@@ -142,11 +142,13 @@ pub struct CloudflareFindings {
     pub mapped_missing: Vec<CfMappedMissing>,
     pub mapped_unmarked: Vec<CfMappedUnmarked>,
     pub unmarked_unmapped: Vec<CfUnmarkedUnmapped>,
+    pub unmanaged_zone: Vec<CfUnmanagedZone>,
 }
 
 impl CloudflareFindings {
     fn is_empty(&self) -> bool {
-        self.marked_unmapped.is_empty()
+        self.unmanaged_zone.is_empty()
+            && self.marked_unmapped.is_empty()
             && self.pending_removal.is_empty()
             && self.mapped_missing.is_empty()
             && self.mapped_unmarked.is_empty()
@@ -205,6 +207,17 @@ pub struct CfUnmarkedUnmapped {
     #[serde(rename = "type")]
     pub record_type: String,
     pub content: String,
+}
+
+/// A mapping or pending removal stored under a zone the server no longer
+/// manages. Docktornet leaves the record alone, so the audit does not look it
+/// up either. `pending` tells a pending removal from a mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CfUnmanagedZone {
+    pub id: String,
+    pub zone_id: String,
+    pub service_id: String,
+    pub pending: bool,
 }
 
 /// The Caddy routes that differ from the mappings. A route's `id` is its
@@ -417,10 +430,17 @@ pub async fn audit(
                 .list_proxy_host_details(&token)
                 .await
                 .context("list NPM proxy hosts")?;
-            let records = cloudflare
-                .list_records()
-                .await
-                .context("list Cloudflare DNS records")?;
+            let mut records = Vec::new();
+            for zone_id in cloudflare.zone_ids() {
+                records.extend(
+                    cloudflare
+                        .list_records(zone_id)
+                        .await
+                        .with_context(|| format!("list Cloudflare DNS records in zone {zone_id}"))?
+                        .into_iter()
+                        .map(|record| (zone_id.clone(), record)),
+                );
+            }
             Some((hosts, records))
         }
         None => None,
@@ -441,7 +461,13 @@ pub async fn audit(
     let mut report = Report::default();
     if let Some((hosts, records)) = listings {
         report.npm = Some(audit_npm(hosts, &stored, probe, now).await?);
-        report.cloudflare = Some(audit_cloudflare(records, &stored, now));
+        let cloudflare = sources.npm_cloudflare.map(|(_, cloudflare)| cloudflare);
+        report.cloudflare = Some(audit_cloudflare(
+            records,
+            &stored,
+            |zone_id| cloudflare.is_some_and(|client| client.manages(zone_id)),
+            now,
+        ));
     }
     if let (Some(caddy), Some(anchor)) = (sources.caddy, anchor) {
         let anchor = anchor.unwrap_or_else(|| {
@@ -463,8 +489,8 @@ struct Stored {
     machine_last_seen: HashMap<String, i64>,
     npm_hosts: Vec<(String, i64, i64)>,
     pending_npm: Vec<(String, i64, i64, i64)>,
-    cf_records: Vec<(String, String)>,
-    pending_cf: Vec<(String, String, i64)>,
+    cf_records: Vec<(String, String, String)>,
+    pending_cf: Vec<(String, String, String, i64)>,
     caddy_routes: Vec<(String, storage::CaddyRouteRow)>,
     pending_caddy: Vec<storage::PendingCaddyRemoval>,
 }
@@ -599,18 +625,35 @@ async fn audit_npm(
     Ok(findings)
 }
 
-fn audit_cloudflare(mut records: Vec<DnsRecord>, stored: &Stored, now: i64) -> CloudflareFindings {
-    records.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    let by_id: HashMap<&str, &DnsRecord> = records
+/// Compare `records`, each with the managed zone it was listed from, with the
+/// mappings. `manages` says whether a zone ID is a managed zone.
+fn audit_cloudflare(
+    mut records: Vec<(String, DnsRecord)>,
+    stored: &Stored,
+    manages: impl Fn(&str) -> bool,
+    now: i64,
+) -> CloudflareFindings {
+    records.sort_by(|(_, a), (_, b)| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    let by_id: HashMap<(&str, &str), &DnsRecord> = records
         .iter()
-        .map(|record| (record.id.as_str(), record))
+        .map(|(zone_id, record)| ((zone_id.as_str(), record.id.as_str()), record))
         .collect();
     let mut pointed_to = HashSet::new();
     let mut findings = CloudflareFindings::default();
 
-    for (service_id, record_id) in &stored.cf_records {
-        pointed_to.insert(record_id.as_str());
-        let Some(record) = by_id.get(record_id.as_str()) else {
+    for (service_id, record_id, zone_id) in &stored.cf_records {
+        if !manages(zone_id) {
+            findings.unmanaged_zone.push(CfUnmanagedZone {
+                id: record_id.clone(),
+                zone_id: zone_id.clone(),
+                service_id: service_id.clone(),
+                pending: false,
+            });
+            continue;
+        }
+        let key = (zone_id.as_str(), record_id.as_str());
+        pointed_to.insert(key);
+        let Some(record) = by_id.get(&key) else {
             findings.mapped_missing.push(CfMappedMissing {
                 id: record_id.clone(),
                 service_id: service_id.clone(),
@@ -628,9 +671,19 @@ fn audit_cloudflare(mut records: Vec<DnsRecord>, stored: &Stored, now: i64) -> C
         }
     }
 
-    for (service_id, record_id, last_seen) in &stored.pending_cf {
-        pointed_to.insert(record_id.as_str());
-        let record = by_id.get(record_id.as_str());
+    for (service_id, record_id, zone_id, last_seen) in &stored.pending_cf {
+        if !manages(zone_id) {
+            findings.unmanaged_zone.push(CfUnmanagedZone {
+                id: record_id.clone(),
+                zone_id: zone_id.clone(),
+                service_id: service_id.clone(),
+                pending: true,
+            });
+            continue;
+        }
+        let key = (zone_id.as_str(), record_id.as_str());
+        pointed_to.insert(key);
+        let record = by_id.get(&key);
         findings.pending_removal.push(CfPendingRemoval {
             id: record_id.clone(),
             name: record.map(|r| r.name.clone()),
@@ -641,9 +694,9 @@ fn audit_cloudflare(mut records: Vec<DnsRecord>, stored: &Stored, now: i64) -> C
         });
     }
 
-    for record in records
+    for (_, record) in records
         .iter()
-        .filter(|r| !pointed_to.contains(r.id.as_str()))
+        .filter(|(zone_id, r)| !pointed_to.contains(&(zone_id.as_str(), r.id.as_str())))
     {
         match record.marker_owner() {
             Some(owner) => {
@@ -954,10 +1007,11 @@ mod tests {
          ('m1/ok', 0, 1), ('m1/lost', 0, 4), ('m1/drift', 0, 5)",
         "INSERT INTO pending_npm_removals (service_id, npm_index, npm_id, last_seen) VALUES \
          ('m1/old', 0, 3, 9900)",
-        "INSERT INTO cf_dns_records (service_id, record_id) VALUES \
-         ('m1/ok', 'rec-ok'), ('m1/lost', 'rec-lost'), ('m1/drift', 'rec-drift')",
-        "INSERT INTO pending_cf_removals (service_id, record_id, last_seen) VALUES \
-         ('m1/old', 'rec-old', 9900)",
+        "INSERT INTO cf_dns_records (service_id, record_id, zone_id) VALUES \
+         ('m1/ok', 'rec-ok', 'zone-1'), ('m1/lost', 'rec-lost', 'zone-1'), \
+         ('m1/drift', 'rec-drift', 'zone-1')",
+        "INSERT INTO pending_cf_removals (service_id, record_id, zone_id, last_seen) VALUES \
+         ('m1/old', 'rec-old', 'zone-1', 9900)",
     ];
 
     #[tokio::test]
@@ -1112,6 +1166,7 @@ mod tests {
                     record_type: "CNAME".into(),
                     content: "home.example.com".into(),
                 }],
+                unmanaged_zone: vec![],
             }
         );
         drop(open);
@@ -1182,6 +1237,7 @@ mod tests {
                     "mapped_missing": empty,
                     "mapped_unmarked": empty,
                     "unmarked_unmapped": empty,
+                    "unmanaged_zone": empty,
                 },
                 "errors": empty,
             })

@@ -46,7 +46,17 @@ pub struct NpmConfig {
 #[derive(Debug, Clone)]
 pub struct CloudflareConfig {
     pub api_token: Secret,
+    /// The default zone: a `cf.dns` label set without a zone label goes here.
     pub zone_id: String,
+    /// Further managed zones, from `DOCKTORNET_CF_EXTRA_ZONE_IDS`.
+    pub extra_zone_ids: Vec<String>,
+}
+
+impl CloudflareConfig {
+    /// Every managed zone ID, the default zone first.
+    pub fn zone_ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.zone_id.as_str()).chain(self.extra_zone_ids.iter().map(String::as_str))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +73,10 @@ pub enum ConfigError {
     InvalidDuration { name: &'static str, value: String },
     #[error("DOCKTORNET_CADDY_ANCHOR_ID must be a non-empty id without '/'; got '{0}'")]
     InvalidCaddyAnchorId(String),
+    #[error(
+        "Cloudflare zone ID '{0}' is configured twice in DOCKTORNET_CF_ZONE_ID and DOCKTORNET_CF_EXTRA_ZONE_IDS"
+    )]
+    DuplicateZoneId(String),
     #[error("DOCKTORNET_DB_PATH must be absolute, e.g. /data/docktornet.db; got '{0}'")]
     RelativeDbPath(String),
     #[error("DOCKTORNET_DB_PATH must name a file, e.g. /data/docktornet.db; got '{0}'")]
@@ -116,10 +130,11 @@ impl ServerConfig {
                 user: required("DOCKTORNET_NPM_USER")?,
                 password: required("DOCKTORNET_NPM_PASSWORD")?.into(),
             },
-            cloudflare: CloudflareConfig {
-                api_token: required("DOCKTORNET_CF_API_TOKEN")?.into(),
-                zone_id: required("DOCKTORNET_CF_ZONE_ID")?,
-            },
+            cloudflare: parse_cloudflare_config(
+                required("DOCKTORNET_CF_API_TOKEN")?,
+                required("DOCKTORNET_CF_ZONE_ID")?,
+                env.get("DOCKTORNET_CF_EXTRA_ZONE_IDS").map(String::as_str),
+            )?,
             cloudflare_api_url: parse_cloudflare_api_url(
                 env.get("DOCKTORNET_CF_API_URL")
                     .cloned()
@@ -213,6 +228,35 @@ fn parse_caddy_config(env: &HashMap<String, String>) -> Result<Option<CaddyConfi
         admin_url,
         anchor_id,
     }))
+}
+
+/// The Cloudflare settings. `extra` is a comma-separated list of zone IDs;
+/// whitespace around an entry is ignored, and an empty value or entry adds
+/// nothing. No zone ID may appear twice, the default included.
+fn parse_cloudflare_config(
+    api_token: String,
+    zone_id: String,
+    extra: Option<&str>,
+) -> Result<CloudflareConfig, ConfigError> {
+    let zone_id = zone_id.trim().to_string();
+    if zone_id.is_empty() {
+        return Err(ConfigError::Missing("DOCKTORNET_CF_ZONE_ID"));
+    }
+    let mut extra_zone_ids: Vec<String> = Vec::new();
+    for id in extra.unwrap_or_default().split(',').map(str::trim) {
+        if id.is_empty() {
+            continue;
+        }
+        if id == zone_id || extra_zone_ids.iter().any(|seen| seen == id) {
+            return Err(ConfigError::DuplicateZoneId(id.to_string()));
+        }
+        extra_zone_ids.push(id.to_string());
+    }
+    Ok(CloudflareConfig {
+        api_token: api_token.into(),
+        zone_id,
+        extra_zone_ids,
+    })
 }
 
 /// Like [`parse_url`], but the path must be the v4 API root.  Cloudflare
@@ -729,5 +773,73 @@ mod tests {
             DbConfig::from_map(&env(&[("DOCKTORNET_DB_PATH", "/data/")])),
             Err(ConfigError::DbPathNotAFile(_))
         ));
+    }
+
+    fn with_extra_zones(extra: Option<&str>) -> Result<ServerConfig, ConfigError> {
+        let mut pairs = vec![
+            ("DOCKTORNET_LISTEN", "0.0.0.0:5363"),
+            ("DOCKTORNET_SECRET", SECRET),
+            ("DOCKTORNET_DB_PATH", "/data/x.db"),
+            ("DOCKTORNET_GATUS_CONFIG_DIR", "/etc/gatus/config"),
+            ("DOCKTORNET_NPM_URL", "http://npm:81"),
+            ("DOCKTORNET_NPM_USER", "admin@example.com"),
+            ("DOCKTORNET_NPM_PASSWORD", "pw"),
+            ("DOCKTORNET_CF_API_TOKEN", "token"),
+            ("DOCKTORNET_CF_ZONE_ID", "zone-a"),
+        ];
+        if let Some(extra) = extra {
+            pairs.push(("DOCKTORNET_CF_EXTRA_ZONE_IDS", extra));
+        }
+        ServerConfig::from_map(env(&pairs))
+    }
+
+    #[test]
+    fn extra_zone_ids_are_optional_and_may_be_empty() {
+        for extra in [None, Some(""), Some(" , ,")] {
+            let c = with_extra_zones(extra).unwrap();
+            assert!(c.cloudflare.extra_zone_ids.is_empty(), "{extra:?}");
+            assert_eq!(c.cloudflare.zone_ids().collect::<Vec<_>>(), ["zone-a"]);
+        }
+    }
+
+    #[test]
+    fn a_blank_default_zone_id_is_refused() {
+        let mut env_map = env(&[
+            ("DOCKTORNET_LISTEN", "0.0.0.0:5363"),
+            ("DOCKTORNET_SECRET", SECRET),
+            ("DOCKTORNET_DB_PATH", "/data/x.db"),
+            ("DOCKTORNET_GATUS_CONFIG_DIR", "/etc/gatus/config"),
+            ("DOCKTORNET_NPM_URL", "http://npm:81"),
+            ("DOCKTORNET_NPM_USER", "admin@example.com"),
+            ("DOCKTORNET_NPM_PASSWORD", "pw"),
+            ("DOCKTORNET_CF_API_TOKEN", "token"),
+        ]);
+        env_map.insert("DOCKTORNET_CF_ZONE_ID".into(), "  ".into());
+        assert!(matches!(
+            ServerConfig::from_map(env_map),
+            Err(ConfigError::Missing("DOCKTORNET_CF_ZONE_ID"))
+        ));
+    }
+
+    #[test]
+    fn extra_zone_ids_ignore_whitespace_around_entries() {
+        let c = with_extra_zones(Some(" zone-b ,zone-c,, ")).unwrap();
+        assert_eq!(c.cloudflare.extra_zone_ids, ["zone-b", "zone-c"]);
+        assert_eq!(
+            c.cloudflare.zone_ids().collect::<Vec<_>>(),
+            ["zone-a", "zone-b", "zone-c"]
+        );
+    }
+
+    #[test]
+    fn a_zone_id_listed_twice_is_refused_naming_it() {
+        for (extra, twice) in [("zone-b, zone-b", "zone-b"), ("zone-b,zone-a", "zone-a")] {
+            match with_extra_zones(Some(extra)) {
+                Err(err @ ConfigError::DuplicateZoneId(_)) => {
+                    assert!(err.to_string().contains(&format!("'{twice}'")), "{err}");
+                }
+                other => panic!("{extra}: expected a duplicate zone error, got {other:?}"),
+            }
+        }
     }
 }

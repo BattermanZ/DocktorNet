@@ -258,6 +258,14 @@ A single DNS record per container (not indexed).
 | `docktornet.cf.dns.name` | yes | string | — | `flowsync` | Record name (zone is appended automatically). |
 | `docktornet.cf.dns.target` | yes | string | — | `home.example.com` | CNAME target (must be a full domain). |
 | `docktornet.cf.dns.proxied` | yes | bool | — | `true` | Whether the record is proxied through Cloudflare. |
+| `docktornet.cf.dns.zone` | no | string | the default zone | `example.org` | The managed zone the record goes in, by name, ignoring case and a trailing dot. A name that is not a managed zone is a label error, and no record is created. |
+
+The server manages DNS in the zone `DOCKTORNET_CF_ZONE_ID` names, the default
+zone, and in each zone `DOCKTORNET_CF_EXTRA_ZONE_IDS` lists. Changing a
+container's zone label creates its record in the new zone and deletes the old
+one in the same update, with no grace period. A record stored in a zone that is
+taken out of the configuration is never written to again; `audit` lists it
+under `unmanaged_zone`.
 
 ### Gatus monitors (`docktornet.gatus.<index>.*`)
 

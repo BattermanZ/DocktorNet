@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### After upgrading
+
+- The first start fills the zone of every stored Cloudflare record and pending removal with `DOCKTORNET_CF_ZONE_ID`, and touches no record in Cloudflare. The server now reads the zone's name at startup and refuses to start when the token cannot read it. [#27]
+
+### Added
+
+- One server can manage DNS records in several Cloudflare zones of one account. `DOCKTORNET_CF_EXTRA_ZONE_IDS` lists the zones beside the default zone, `DOCKTORNET_CF_ZONE_ID`, and the `docktornet.cf.dns.zone` label picks one by name. A zone label naming no managed zone is a label error. Changing a container's zone label moves its record to the new zone in the same update. A record in a zone taken out of the configuration is never written to again, and `audit` lists it under `unmanaged_zone`. The token needs `Zone:Read` and `DNS:Edit` on every managed zone. [#27]
+
+[#27]: https://github.com/BattermanZ/DocktorNet/issues/27
+
 ## v1.2.0 - 2026-10-22
 
 ### After upgrading

@@ -196,6 +196,7 @@ mod tests {
             crate::config::CloudflareConfig {
                 api_token: "t".into(),
                 zone_id: "z".into(),
+                extra_zone_ids: Vec::new(),
             },
         );
         let reconciler = Reconciler::with_clients(
@@ -325,6 +326,7 @@ mod tests {
             crate::config::CloudflareConfig {
                 api_token: "t".into(),
                 zone_id: "z".into(),
+                extra_zone_ids: Vec::new(),
             },
             external.url(),
         );

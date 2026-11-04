@@ -158,3 +158,45 @@ fn audit_only_caddy_without_caddy_configured_exits_2() {
     assert!(stderr.contains("DOCKTORNET_CADDY_ADMIN_URL"), "{stderr}");
     assert!(!dir.path().join("server.db").exists());
 }
+
+#[test]
+fn a_zone_the_token_cannot_read_stops_the_server_naming_it() {
+    let mut cf = mockito::Server::new();
+    cf.mock("GET", "/client/v4/zones/z")
+        .with_status(200)
+        .with_body(r#"{"success":true,"result":{"id":"z","name":"example.com"}}"#)
+        .create();
+    cf.mock("GET", "/client/v4/zones/z2")
+        .with_status(403)
+        .with_body(r#"{"success":false,"errors":[{"code":9109,"message":"Unauthorized"}]}"#)
+        .create();
+    let dir = tempdir().unwrap();
+    let mut child = Command::new(BIN)
+        .current_dir(dir.path())
+        .env_clear()
+        .env("DOCKTORNET_LISTEN", format!("127.0.0.1:{}", free_port()))
+        .env("DOCKTORNET_SECRET", "0123456789abcdef".repeat(4))
+        .env("DOCKTORNET_DB_PATH", dir.path().join("server.db"))
+        .env("DOCKTORNET_ALLOW_EPHEMERAL_DB", "true")
+        .env("DOCKTORNET_GATUS_CONFIG_DIR", dir.path().join("gatus"))
+        .env("DOCKTORNET_NPM_URL", "http://127.0.0.1:9")
+        .env("DOCKTORNET_NPM_USER", "u")
+        .env("DOCKTORNET_NPM_PASSWORD", "p")
+        .env("DOCKTORNET_CF_API_URL", format!("{}/client/v4", cf.url()))
+        .env("DOCKTORNET_CF_API_TOKEN", "t")
+        .env("DOCKTORNET_CF_ZONE_ID", "z")
+        .env("DOCKTORNET_CF_EXTRA_ZONE_IDS", "z2")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let code = wait_with_limit(&mut child, Duration::from_secs(15));
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("cannot read Cloudflare zone 'z2'"),
+        "{stderr}"
+    );
+}
