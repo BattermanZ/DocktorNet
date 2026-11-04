@@ -65,6 +65,10 @@ _Avoid_: main zone, primary zone
 A Cloudflare zone the server is configured to write DNS records in: the default zone and each one in `DOCKTORNET_CF_EXTRA_ZONE_IDS`. Docktornet never creates, updates or deletes a record in any other zone, even one it once managed.
 _Avoid_: configured zone, our zone
 
+**Stranded record**:
+A service's old Cloudflare DNS record left in a zone that is no longer a managed zone, after the server gave the service a record in a managed zone instead. Docktornet keeps it in its database, never writes to it, and deletes it the next time its zone is a managed zone. It outlives its service.
+_Avoid_: orphan record, leftover record
+
 ### Caddy
 
 **Caddy route**:

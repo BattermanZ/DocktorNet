@@ -85,9 +85,21 @@ never creates, updates or deletes a record in a zone it does not manage, and
 `audit` lists each one it still stores under `unmanaged_zone`. A container
 still labelled for that zone gets a label error. Changing the default zone does
 the same to records stored under the old default, unless the old default is
-listed in `DOCKTORNET_CF_EXTRA_ZONE_IDS`. A service whose record is stored in
-an unmanaged zone gets no record in its new zone either: the server keeps the
-stored record as it is, so check `unmanaged_zone` before taking a zone out.
+listed in `DOCKTORNET_CF_EXTRA_ZONE_IDS`.
+
+A running container whose record sits in a zone the server no longer manages,
+and whose labels ask for a managed zone, gets a new record there on the next
+update or full resync. The new zone is usually the new default. Its old
+record stays where it was, as a stranded record, and `audit` lists it under
+`unmanaged_zone` with `stranded` set to true. A stranded record stays when its
+container leaves.
+
+To clear stranded records, put their zone back in
+`DOCKTORNET_CF_EXTRA_ZONE_IDS` and restart the server. The next
+pending-removal sweep, within a minute, or the startup full resync deletes
+every stranded record in that zone, including those whose service has left.
+Until then `audit` lists each one under `marked_unmapped`. Once it lists none
+of them, take the zone out again.
 
 ### Upgrading from a single `.env`
 
@@ -222,7 +234,7 @@ ran.
 | `mapped_unmarked` | A mapped resource with no marker, or a marker naming another service or index. | `service_id`, `npm_index` (NPM), and what the resource carries: `marker` (NPM) or `comment` (Cloudflare) |
 | `unmarked_unreachable` (NPM) | A proxy host with no marker and no mapping whose `forward_host:forward_port` does not take a TCP connect within 2 seconds: refused, unresolvable, unroutable or silent. At most 8 probes run at once. | `forward_host`, `forward_port` |
 | `unmarked_unmapped` (Cloudflare) | A record of any type with no marker and no mapping. It is listed without a probe, since a record does not say which port to try, so hand-made records show up here too. | `content` |
-| `unmanaged_zone` (Cloudflare) | A mapping or pending removal stored under a zone the server no longer manages. The server leaves the record alone and the audit does not look it up. | `zone_id`, `service_id`, and `pending`, true for a pending removal |
+| `unmanaged_zone` (Cloudflare) | A mapping, pending removal or stranded record stored under a zone the server no longer manages. The server leaves the record alone and the audit does not look it up. | `zone_id`, `service_id`, `pending`, true for a pending removal, and `stranded`, true for a stranded record |
 
 The Caddy section has its own four lists. A Caddy entry's `id` is the route's
 `@id`, and `hosts` is what its host matcher holds. A marker can't be turned

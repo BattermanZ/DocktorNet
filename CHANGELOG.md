@@ -4,13 +4,14 @@
 
 ### After upgrading
 
+- Take a copy of `docktornet.db` before the first start. Migrations 0011 and 0012 run then, and a 1.2.0 server refuses the database they leave, so going back means putting the copy back. [#27] [#29]
 - The first start fills the zone of every stored Cloudflare record and pending removal with `DOCKTORNET_CF_ZONE_ID`, and touches no record in Cloudflare. The server now reads the zone's name at startup and refuses to start when the token cannot read it. [#27]
 - A script that reads a backup's Cloudflare files reads them from `cloudflare/zones/<zone ID>/` now, one directory per managed zone. [#28]
 - `scripts/backup_external_state.sh` no longer expands `~` in its env file, as Docker Compose never did: write `DOCKTORNET_BACKUP_DIR` and `DOCKTORNET_BACKUP_GATUS_DIR` as full paths. The script refuses either one starting with `~`. [#30]
 
 ### Added
 
-- One server can manage DNS records in several Cloudflare zones of one account. `DOCKTORNET_CF_EXTRA_ZONE_IDS` lists the zones beside the default zone, `DOCKTORNET_CF_ZONE_ID`, and the `docktornet.cf.dns.zone` label picks one by name. A zone label naming no managed zone is a label error. Changing a container's zone label moves its record to the new zone in the same update. A record in a zone taken out of the configuration is never written to again, and `audit` lists it under `unmanaged_zone`. The token needs `Zone:Read` and `DNS:Edit` on every managed zone. [#27]
+- One server can manage DNS records in several Cloudflare zones of one account. `DOCKTORNET_CF_EXTRA_ZONE_IDS` lists the zones beside the default zone, `DOCKTORNET_CF_ZONE_ID`, and the `docktornet.cf.dns.zone` label picks one by name. A zone label naming no managed zone is a label error. Changing a container's zone label moves its record to the new zone in the same update. A record in a zone taken out of the configuration is never written to again, and `audit` lists it under `unmanaged_zone`. A running container whose record sits in such a zone gets a new record in the managed zone its labels ask for, and the old one is kept as a stranded record, listed by `audit` with `stranded` set to true, until its zone is managed again and the server deletes it. The token needs `Zone:Read` and `DNS:Edit` on every managed zone. [#27] [#29]
 
 ### Changed
 
@@ -22,6 +23,7 @@
 
 [#27]: https://github.com/BattermanZ/DocktorNet/issues/27
 [#28]: https://github.com/BattermanZ/DocktorNet/issues/28
+[#29]: https://github.com/BattermanZ/DocktorNet/issues/29
 [#30]: https://github.com/BattermanZ/DocktorNet/issues/30
 
 ## v1.2.0 - 2026-10-22

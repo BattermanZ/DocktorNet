@@ -265,7 +265,9 @@ zone, and in each zone `DOCKTORNET_CF_EXTRA_ZONE_IDS` lists. Changing a
 container's zone label creates its record in the new zone and deletes the old
 one in the same update, with no grace period. A record stored in a zone that is
 taken out of the configuration is never written to again; `audit` lists it
-under `unmanaged_zone`.
+under `unmanaged_zone`. A running container whose record sits in such a zone
+gets a new one in the managed zone its labels ask for, and the server deletes
+the old one once its zone is managed again.
 
 ### Gatus monitors (`docktornet.gatus.<index>.*`)
 

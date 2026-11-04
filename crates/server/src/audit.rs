@@ -209,15 +209,17 @@ pub struct CfUnmarkedUnmapped {
     pub content: String,
 }
 
-/// A mapping or pending removal stored under a zone the server no longer
-/// manages. Docktornet leaves the record alone, so the audit does not look it
-/// up either. `pending` tells a pending removal from a mapping.
+/// A mapping, pending removal or stranded record stored under a zone the
+/// server no longer manages. Docktornet leaves the record alone, so the audit
+/// does not look it up either. `pending` marks a pending removal and
+/// `stranded` a stranded record; a mapping has neither.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CfUnmanagedZone {
     pub id: String,
     pub zone_id: String,
     pub service_id: String,
     pub pending: bool,
+    pub stranded: bool,
 }
 
 /// The Caddy routes that differ from the mappings. A route's `id` is its
@@ -491,6 +493,7 @@ struct Stored {
     pending_npm: Vec<(String, i64, i64, i64)>,
     cf_records: Vec<(String, String, String)>,
     pending_cf: Vec<(String, String, String, i64)>,
+    stranded_cf: Vec<(String, String, String)>,
     caddy_routes: Vec<(String, storage::CaddyRouteRow)>,
     pending_caddy: Vec<storage::PendingCaddyRemoval>,
 }
@@ -516,6 +519,9 @@ impl Stored {
         let pending_cf = storage::list_pending_cf_removals(&mut *tx)
             .await
             .context("read pending Cloudflare removals")?;
+        let stranded_cf = storage::list_stranded_cf_records(&mut *tx)
+            .await
+            .context("read stranded Cloudflare records")?;
         let caddy_routes = storage::list_caddy_routes(&mut *tx)
             .await
             .context("read Caddy mappings")?;
@@ -529,6 +535,7 @@ impl Stored {
             pending_npm,
             cf_records,
             pending_cf,
+            stranded_cf,
             caddy_routes,
             pending_caddy,
         })
@@ -648,6 +655,7 @@ fn audit_cloudflare(
                 zone_id: zone_id.clone(),
                 service_id: service_id.clone(),
                 pending: false,
+                stranded: false,
             });
             continue;
         }
@@ -678,6 +686,7 @@ fn audit_cloudflare(
                 zone_id: zone_id.clone(),
                 service_id: service_id.clone(),
                 pending: true,
+                stranded: false,
             });
             continue;
         }
@@ -691,6 +700,22 @@ fn audit_cloudflare(
             service_id: service_id.clone(),
             last_seen: *last_seen,
             last_seen_secs_ago: now - last_seen,
+        });
+    }
+
+    // A stranded record in a zone managed again is listed with the records no
+    // mapping points to, until the sweep deletes it.
+    for (service_id, record_id, zone_id) in stored
+        .stranded_cf
+        .iter()
+        .filter(|(_, _, zone_id)| !manages(zone_id))
+    {
+        findings.unmanaged_zone.push(CfUnmanagedZone {
+            id: record_id.clone(),
+            zone_id: zone_id.clone(),
+            service_id: service_id.clone(),
+            pending: false,
+            stranded: true,
         });
     }
 
@@ -1170,6 +1195,58 @@ mod tests {
             }
         );
         drop(open);
+    }
+
+    #[test]
+    fn stranded_records_are_listed_until_the_sweep_deletes_them() {
+        let stored = Stored {
+            machine_last_seen: HashMap::new(),
+            npm_hosts: vec![],
+            pending_npm: vec![],
+            cf_records: vec![],
+            pending_cf: vec![],
+            stranded_cf: vec![
+                ("m1/a".into(), "rec-back".into(), "zone-1".into()),
+                ("m1/a".into(), "rec-away".into(), "zone-9".into()),
+            ],
+            caddy_routes: vec![],
+            pending_caddy: vec![],
+        };
+        let records = vec![(
+            "zone-1".to_string(),
+            serde_json::from_value::<DnsRecord>(record(
+                "rec-back",
+                "a.example.com",
+                Some("docktornet:m1/a"),
+            ))
+            .unwrap(),
+        )];
+
+        let findings = audit_cloudflare(records, &stored, |zone| zone == "zone-1", NOW);
+
+        // The one in a zone managed again is a marked record no mapping points
+        // to, until the sweep deletes it.
+        assert_eq!(
+            findings,
+            CloudflareFindings {
+                marked_unmapped: vec![CfMarkedUnmapped {
+                    id: "rec-back".into(),
+                    name: "a.example.com".into(),
+                    record_type: "CNAME".into(),
+                    service_id: "m1/a".into(),
+                    machine_last_seen: None,
+                    machine_last_seen_secs_ago: None,
+                }],
+                unmanaged_zone: vec![CfUnmanagedZone {
+                    id: "rec-away".into(),
+                    zone_id: "zone-9".into(),
+                    service_id: "m1/a".into(),
+                    pending: false,
+                    stranded: true,
+                }],
+                ..Default::default()
+            }
+        );
     }
 
     #[tokio::test]

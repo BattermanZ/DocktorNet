@@ -596,7 +596,7 @@ pub async fn list_cf_dns_records(
 }
 
 pub async fn set_cf_dns_record(
-    pool: &Pool<Sqlite>,
+    db: impl SqliteExecutor<'_>,
     service_id: &str,
     record_id: &str,
     zone_id: &str,
@@ -611,7 +611,7 @@ pub async fn set_cf_dns_record(
     .bind(service_id)
     .bind(record_id)
     .bind(zone_id)
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(())
 }
@@ -639,6 +639,87 @@ pub async fn delete_cf_dns_record(pool: &Pool<Sqlite>, service_id: &str) -> sqlx
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Record `record_id` in the unmanaged zone `zone_id` as a stranded record of
+/// `service_id`. Recording one twice keeps the first row.
+pub async fn add_stranded_cf_record(
+    db: impl SqliteExecutor<'_>,
+    service_id: &str,
+    record_id: &str,
+    zone_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO stranded_cf_records (zone_id, record_id, service_id) VALUES (?, ?, ?) \
+         ON CONFLICT(zone_id, record_id) DO NOTHING",
+    )
+    .bind(zone_id)
+    .bind(record_id)
+    .bind(service_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Give a service the record `(record_id, zone_id)` in place of `old`, the
+/// record it had in an unmanaged zone, and keep `old` as a stranded record,
+/// in one transaction.
+pub async fn replace_cf_dns_record_stranding_old(
+    pool: &Pool<Sqlite>,
+    service_id: &str,
+    (record_id, zone_id): (&str, &str),
+    (old_record_id, old_zone_id): (&str, &str),
+) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    add_stranded_cf_record(&mut *tx, service_id, old_record_id, old_zone_id).await?;
+    set_cf_dns_record(&mut *tx, service_id, record_id, zone_id).await?;
+    tx.commit().await
+}
+
+/// Every stranded record as `(service_id, record_id, zone_id)`, ordered by
+/// service, zone and record.
+pub async fn list_stranded_cf_records(
+    db: impl SqliteExecutor<'_>,
+) -> sqlx::Result<Vec<(String, String, String)>> {
+    sqlx::query_as(
+        "SELECT service_id, record_id, zone_id FROM stranded_cf_records \
+         ORDER BY service_id, zone_id, record_id",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// Forget the stranded record `record_id` in `zone_id`.
+pub async fn delete_stranded_cf_record(
+    pool: &Pool<Sqlite>,
+    record_id: &str,
+    zone_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM stranded_cf_records WHERE zone_id = ? AND record_id = ?")
+        .bind(zone_id)
+        .bind(record_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Whether a service's mapping or pending removal holds `record_id` in
+/// `zone_id`.
+pub async fn cf_record_in_use(
+    pool: &Pool<Sqlite>,
+    record_id: &str,
+    zone_id: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM cf_dns_records \
+           WHERE {CF_ZONE_ID} = ?1 AND record_id = ?2) \
+         OR EXISTS (SELECT 1 FROM pending_cf_removals \
+           WHERE {CF_ZONE_ID} = ?1 AND record_id = ?2)"
+    ))
+    .bind(zone_id)
+    .bind(record_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// A Caddy route a service owns: its ownership mapping row.
