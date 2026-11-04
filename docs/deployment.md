@@ -45,7 +45,9 @@ openssl rand -hex 32
 | `DOCKTORNET_DRY_RUN` | optional (`true`) | — |
 | `DOCKTORNET_ADOPT_EXISTING` | optional (`false`); enables hostname adoption of unmarked resources, see [Ownership markers](#ownership-markers-and-adoption) | — |
 | `DOCKTORNET_NPM_*` | required | — |
-| `DOCKTORNET_CF_API_TOKEN`, `DOCKTORNET_CF_ZONE_ID` | required | — |
+| `DOCKTORNET_CF_API_TOKEN` | required; needs `Zone:Read` and `DNS:Edit` on every managed zone | — |
+| `DOCKTORNET_CF_ZONE_ID` | required; the default zone, where a record without a `docktornet.cf.dns.zone` label goes | — |
+| `DOCKTORNET_CF_EXTRA_ZONE_IDS` | optional (none); comma-separated IDs of further zones to manage, in the same Cloudflare account. See [Several Cloudflare zones](#several-cloudflare-zones) | — |
 | `DOCKTORNET_CF_API_URL` | optional (`https://api.cloudflare.com/client/v4`); the dev stack points it at its stub | — |
 | `DOCKTORNET_CADDY_ADMIN_URL` | optional; Caddy's admin API, such as `http://caddy:2019`. Unset turns the Caddy integration off. See [Caddy](#caddy) | — |
 | `DOCKTORNET_CADDY_ANCHOR_ID` | optional (`docktornet`); the `@id` of the anchor route, non-empty and without `/` | — |
@@ -54,6 +56,50 @@ openssl rand -hex 32
 | `DOCKTORNET_MACHINE_ID` | — | required; non-empty, with no `/`, whitespace or control characters. Give each agent its own: within 5 minutes of the first agent's last push, the server answers `409` to another agent pushing the same id with a different forward host |
 | `DOCKTORNET_FORWARD_HOST` | — | required |
 | `DOCKTORNET_SOCKETS` | — | required |
+
+### Several Cloudflare zones
+
+One server can manage DNS records in several zones of one Cloudflare account.
+`DOCKTORNET_CF_ZONE_ID` names the default zone, and
+`DOCKTORNET_CF_EXTRA_ZONE_IDS` lists the others, comma-separated. A container
+picks its zone by name with `docktornet.cf.dns.zone`, such as `example.org`;
+without that label its record goes in the default zone.
+
+Give the API token `Zone:Read` and `DNS:Edit` on every managed zone. At
+startup the server reads each zone's name. It refuses to start, naming the
+zone, when the token cannot read one, when a zone ID is listed twice, or when
+two IDs are zones of the same name. When Cloudflare is only out of reach, the
+server starts anyway and reads the zones again on the next DNS update.
+
+Changing a container's zone label creates its record in the new zone, then
+deletes the old one, in the same update and with no grace period. If the
+create fails, the old record stays, and the next update tries again.
+
+A zone label naming a zone the server does not manage is a label error, logged
+like any other. The `cf.dns` labels count as missing: a running container that
+has other docktornet labels loses its record in the next update, and one with
+only `cf.dns` labels leaves, so its record goes after the grace period.
+
+Taking a zone out of the configuration leaves its records alone: the server
+never creates, updates or deletes a record in a zone it does not manage, and
+`audit` lists each one it still stores under `unmanaged_zone`. A container
+still labelled for that zone gets a label error. Changing the default zone does
+the same to records stored under the old default, unless the old default is
+listed in `DOCKTORNET_CF_EXTRA_ZONE_IDS`.
+
+A running container whose record sits in a zone the server no longer manages,
+and whose labels ask for a managed zone, gets a new record there on the next
+update or full resync. The new zone is usually the new default. Its old
+record stays where it was, as a stranded record, and `audit` lists it under
+`unmanaged_zone` with `stranded` set to true. A stranded record stays when its
+container leaves.
+
+To clear stranded records, put their zone back in
+`DOCKTORNET_CF_EXTRA_ZONE_IDS` and restart the server. The next
+pending-removal sweep, within a minute, or the startup full resync deletes
+every stranded record in that zone, including those whose service has left.
+Until then `audit` lists each one under `marked_unmapped`. Once it lists none
+of them, take the zone out again.
 
 ### Upgrading from a single `.env`
 
@@ -156,7 +202,8 @@ to report.
     "pending_removal": [],
     "mapped_missing": [],
     "mapped_unmarked": [],
-    "unmarked_unmapped": []
+    "unmarked_unmapped": [],
+    "unmanaged_zone": []
   },
   "caddy": {
     "marked_unmapped": [],
@@ -187,6 +234,7 @@ ran.
 | `mapped_unmarked` | A mapped resource with no marker, or a marker naming another service or index. | `service_id`, `npm_index` (NPM), and what the resource carries: `marker` (NPM) or `comment` (Cloudflare) |
 | `unmarked_unreachable` (NPM) | A proxy host with no marker and no mapping whose `forward_host:forward_port` does not take a TCP connect within 2 seconds: refused, unresolvable, unroutable or silent. At most 8 probes run at once. | `forward_host`, `forward_port` |
 | `unmarked_unmapped` (Cloudflare) | A record of any type with no marker and no mapping. It is listed without a probe, since a record does not say which port to try, so hand-made records show up here too. | `content` |
+| `unmanaged_zone` (Cloudflare) | A mapping, pending removal or stranded record stored under a zone the server no longer manages. The server leaves the record alone and the audit does not look it up. | `zone_id`, `service_id`, `pending`, true for a pending removal, and `stranded`, true for a stranded record |
 
 The Caddy section has its own four lists. A Caddy entry's `id` is the route's
 `@id`, and `hosts` is what its host matcher holds. A marker can't be turned
@@ -232,13 +280,24 @@ file holding the server's NPM and Cloudflare keys, such as `deploy/server.env`:
 ./scripts/backup_external_state.sh deploy/server.env
 ```
 
+The script reads the env file as Docker Compose's `env_file` does, and never
+runs it as shell code. An unquoted value runs to the end of the line, spaces
+included, less a ` #` comment, and `$NAME` and `${NAME:-default}` expand from
+the environment or an earlier line, as in Compose. A single-quoted value is
+taken as written. A `~` is not expanded, so the script refuses a
+`DOCKTORNET_BACKUP_DIR` or `DOCKTORNET_BACKUP_GATUS_DIR` that starts with
+one: write the full path.
+
 Each run writes `docktornet-backups/<stamp>/`, where the stamp is the UTC start
 time as `YYYYMMDDTHHMMSSZ`:
 
 | Path | What it holds |
 | --- | --- |
 | `npm/*.json` | NPM proxy hosts, certificates, redirection hosts, dead hosts, streams, access lists and settings |
-| `cloudflare/*.json` | The token check, the zone, its settings (skipped with a warning when the token gets a 403) and every DNS record |
+| `cloudflare/token-verify.json` | The token check |
+| `cloudflare/zones/<zone ID>/zone.json` | One managed zone, its name included: the default zone and each zone in `DOCKTORNET_CF_EXTRA_ZONE_IDS` get a directory |
+| `cloudflare/zones/<zone ID>/zone-settings.json` | That zone's settings, skipped with a warning when the token gets a 403 |
+| `cloudflare/zones/<zone ID>/dns-records.json` | Every DNS record in that zone |
 | `docktornet.db` | A consistent copy of the server's database, with the ownership mappings and pending removals |
 | `gatus-config.tar.gz` | The whole Gatus config directory, base config included |
 
@@ -253,8 +312,10 @@ signal mid-copy cannot clean up, and leaves a `.docktornet-backup-*.db` file
 next to the database. Delete it; the server never reads it.
 
 The script works in `<stamp>.partial` and renames it to `<stamp>` only after
-every part has succeeded. On a failure it exits non-zero, prints
-`backup FAILED` and leaves the `.partial` directory for inspection. The server
+every part has succeeded, every managed zone included. On a failure it exits
+non-zero, prints `backup FAILED` and leaves the `.partial` directory for
+inspection. Before it writes anything, it exits 2 when a zone ID holds anything
+but letters, digits, `-` and `_`, or when one is listed twice. The server
 can replace a Gatus file while `tar` reads the directory. The script accepts
 `tar`'s exit 1 for that case, since every file is written under a temporary
 name and renamed into place, so the archive holds each file whole.

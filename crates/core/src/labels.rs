@@ -76,6 +76,11 @@ pub struct CloudflareDns {
     pub name: String,
     pub target: String,
     pub proxied: bool,
+    /// The zone the record goes in, as the `zone` label names it. `None` means
+    /// the server's default zone. The server checks it against the zones it
+    /// manages, since only the server knows them.
+    #[serde(default)]
+    pub zone: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,16 +435,22 @@ fn build_cf_dns(fields: &BTreeMap<String, String>) -> Result<CloudflareDns, Stri
     let name = fields.get("name").ok_or("missing name")?.clone();
     let target = fields.get("target").ok_or("missing target")?.clone();
     let proxied = parse_bool(fields.get("proxied").ok_or("missing proxied")?)?;
+    let zone = match fields.get("zone").map(|zone| zone.trim()) {
+        None => None,
+        Some("") => return Err("empty zone".to_string()),
+        Some(zone) => Some(zone.to_string()),
+    };
 
     Ok(CloudflareDns {
         name,
         target,
         proxied,
+        zone,
     })
 }
 
 fn is_cf_dns_field(field: &str) -> bool {
-    matches!(field, "name" | "target" | "proxied")
+    matches!(field, "name" | "target" | "proxied" | "zone")
 }
 
 fn build_gatus(index: u8, fields: &BTreeMap<String, String>) -> Result<GatusMonitor, String> {
@@ -906,6 +917,31 @@ mod tests {
         assert_eq!(dns.name, "myapp");
         assert_eq!(dns.target, "home.example.com");
         assert!(dns.proxied);
+        assert_eq!(dns.zone, None);
+    }
+
+    #[test]
+    fn cf_dns_carries_the_zone_label_as_written() {
+        let p = parse(&lbl(&[
+            ("docktornet.cf.dns.name", "myapp"),
+            ("docktornet.cf.dns.target", "home.example.com"),
+            ("docktornet.cf.dns.proxied", "false"),
+            ("docktornet.cf.dns.zone", " Example.ORG. "),
+        ]));
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert_eq!(p.cf_dns.unwrap().zone.as_deref(), Some("Example.ORG."));
+    }
+
+    #[test]
+    fn cf_dns_with_an_empty_zone_is_invalid() {
+        let p = parse(&lbl(&[
+            ("docktornet.cf.dns.name", "myapp"),
+            ("docktornet.cf.dns.target", "home.example.com"),
+            ("docktornet.cf.dns.proxied", "false"),
+            ("docktornet.cf.dns.zone", " "),
+        ]));
+        assert!(p.cf_dns.is_none());
+        assert_eq!(p.warnings, ["cf.dns: empty zone"]);
     }
 
     #[test]

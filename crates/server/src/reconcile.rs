@@ -175,10 +175,10 @@ pub struct RemovedService {
     pub last_seen: i64,
     /// `(npm_index, npm_id)` for every NPM proxy host the service owned.
     pub npm_hosts: Vec<(i64, i64)>,
-    /// The Cloudflare DNS `record_id` the service owned, captured before the
-    /// `cf_dns_records` cascade wipes it, so the public record can still be
-    /// deleted after the service row is gone.
-    pub cf_record: Option<String>,
+    /// The Cloudflare DNS `(record_id, zone_id)` the service owned, captured
+    /// before the `cf_dns_records` cascade wipes it, so the public record can
+    /// still be deleted after the service row is gone.
+    pub cf_record: Option<(String, String)>,
     /// `(caddy_index, hosts)` for every Caddy route the service owned,
     /// captured before the `caddy_routes` cascade wipes them.
     pub caddy_routes: Vec<(i64, Vec<String>)>,
@@ -305,6 +305,21 @@ fn lists_npm_index(labels: &docktornet_core::labels::ParsedLabels, npm_index: i6
     labels.npm.iter().any(|host| is_index(host.index))
         || (crate::integrations::intended::has_intent(labels)
             && labels.npm_malformed.iter().any(|&index| is_index(index)))
+}
+
+fn cf_external(err: impl Into<anyhow::Error>) -> ReconcileError {
+    ReconcileError::External(err.into())
+}
+
+/// Report a `cf.dns` label set whose zone label names no managed zone. It is
+/// a label error like any other, so it is logged the way the label parser's
+/// warnings are.
+fn warn_cf_zone_label(service_id: &str, reason: &str) {
+    tracing::warn!(
+        service_id,
+        warnings = ?[reason],
+        "dropping malformed docktornet labels; affected resources will not be published"
+    );
 }
 
 fn cf_record_matches(
@@ -698,90 +713,180 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Bring the service's DNS record in line with `dns`, in `zone`, the
+    /// managed zone its labels ask for.
     async fn reconcile_cloudflare(
         &self,
+        client: &crate::integrations::cloudflare::CloudflareClient,
         service_id: &str,
         dns: &docktornet_core::labels::CloudflareDns,
+        zone: &crate::integrations::cloudflare::Zone,
     ) -> Result<(), ReconcileError> {
-        let Some(client) = &self.cloudflare else {
-            tracing::warn!(
-                service_id,
-                "Cloudflare DNS labels present but Cloudflare client is not configured"
-            );
+        let payload = crate::integrations::cloudflare::dns_payload(dns, &zone.name, service_id);
+        let Some((id, stored_zone)) =
+            crate::storage::get_cf_dns_record(&self.db, service_id).await?
+        else {
+            let id = self
+                .place_cf_record(client, service_id, &payload, &zone.id)
+                .await?;
+            crate::storage::set_cf_dns_record(&self.db, service_id, &id, &zone.id).await?;
             return Ok(());
         };
-        let zone = client
-            .zone()
-            .await
-            .map_err(|err| ReconcileError::External(err.into()))?;
-        let payload = crate::integrations::cloudflare::dns_payload(dns, &zone.name, service_id);
-        let existing_id = crate::storage::get_cf_dns_record(&self.db, service_id).await?;
-
-        if let Some(id) = existing_id {
-            // Only PUT when the record has actually drifted.  The intent hash is
-            // per-machine, so any unrelated label change re-runs this loop for
-            // every cf_dns service; an unconditional update would issue a
-            // redundant public-API write each time.  Mirrors resync_cloudflare.
-            let existing = client
-                .get_record(&id)
-                .await
-                .map_err(|err| ReconcileError::External(err.into()))?;
-            match existing {
-                // The record was deleted out-of-band, so the stored id is dead;
-                // recreate it and remap to the new id rather than PUT to a 404.
-                None => {
-                    tracing::info!(service_id, "cf record missing, recreating");
-                    let created = client
-                        .create_record(&payload)
-                        .await
-                        .map_err(|err| ReconcileError::External(err.into()))?;
-                    crate::storage::set_cf_dns_record(&self.db, service_id, &created.id).await?;
-                }
-                Some(found) if !cf_record_matches(&found, &payload) => {
-                    tracing::info!(service_id, record_id = %id, "cf record drifted, updating");
-                    client
-                        .update_record(&id, &payload)
-                        .await
-                        .map_err(|err| ReconcileError::External(err.into()))?;
-                }
-                Some(_) => {
-                    tracing::debug!(service_id, record_id = %id, "cf record already in sync");
-                }
-            }
-            return Ok(());
+        if !client.manages(&stored_zone) {
+            return self
+                .replace_unmanaged_cf_record(
+                    client,
+                    service_id,
+                    &payload,
+                    (&id, &stored_zone),
+                    &zone.id,
+                )
+                .await;
+        }
+        if stored_zone != zone.id {
+            return self
+                .move_cf_record(client, service_id, &payload, (&id, &stored_zone), &zone.id)
+                .await;
         }
 
-        // No mapping: a record marked for this service is adopted before any
-        // create, with no flag needed.
+        // Only PUT when the record has actually drifted.  The intent hash is
+        // per-machine, so any unrelated label change re-runs this loop for
+        // every cf_dns service; an unconditional update would issue a
+        // redundant public-API write each time.  Mirrors resync_cloudflare.
+        let existing = client
+            .get_record(&zone.id, &id)
+            .await
+            .map_err(cf_external)?;
+        match existing {
+            // The record was deleted out-of-band, so the stored id is dead;
+            // recreate it and remap to the new id rather than PUT to a 404.
+            None => {
+                tracing::info!(service_id, "cf record missing, recreating");
+                let created = client
+                    .create_record(&zone.id, &payload)
+                    .await
+                    .map_err(cf_external)?;
+                crate::storage::set_cf_dns_record(&self.db, service_id, &created.id, &zone.id)
+                    .await?;
+            }
+            Some(found) if !cf_record_matches(&found, &payload) => {
+                tracing::info!(service_id, record_id = %id, "cf record drifted, updating");
+                client
+                    .update_record(&zone.id, &id, &payload)
+                    .await
+                    .map_err(cf_external)?;
+            }
+            Some(_) => {
+                tracing::debug!(service_id, record_id = %id, "cf record already in sync");
+            }
+        }
+        Ok(())
+    }
+
+    /// Move a service's record from the zone `old` lives in to `zone_id`:
+    /// create it there, then delete the old one, at once and with no grace
+    /// period. A failed create leaves the old record and its mapping in place,
+    /// so the next apply tries the move again; the record a failed delete
+    /// leaves behind in the new zone carries the marker, so that retry adopts
+    /// it rather than creating another.
+    async fn move_cf_record(
+        &self,
+        client: &crate::integrations::cloudflare::CloudflareClient,
+        service_id: &str,
+        payload: &crate::integrations::cloudflare::DnsRecordPayload,
+        (old_id, old_zone): (&str, &str),
+        zone_id: &str,
+    ) -> Result<(), ReconcileError> {
+        let id = self
+            .place_cf_record(client, service_id, payload, zone_id)
+            .await?;
+        client
+            .delete_record(old_zone, old_id)
+            .await
+            .map_err(cf_external)?;
+        tracing::info!(
+            service_id,
+            record_id = %id,
+            zone_id,
+            old_record_id = %old_id,
+            old_zone_id = %old_zone,
+            "cf record moved to another zone"
+        );
+        crate::storage::set_cf_dns_record(&self.db, service_id, &id, zone_id).await?;
+        Ok(())
+    }
+
+    /// Give a service whose record `old` sits in a zone the server no longer
+    /// manages a record in `zone_id`, and keep `old` as a stranded record.
+    /// Nothing reaches the unmanaged zone: the pending-removal sweep deletes
+    /// the stranded record once its zone is managed again. A failed create
+    /// leaves the mapping as it was, so the next pass tries again.
+    async fn replace_unmanaged_cf_record(
+        &self,
+        client: &crate::integrations::cloudflare::CloudflareClient,
+        service_id: &str,
+        payload: &crate::integrations::cloudflare::DnsRecordPayload,
+        (old_id, old_zone): (&str, &str),
+        zone_id: &str,
+    ) -> Result<(), ReconcileError> {
+        let id = self
+            .place_cf_record(client, service_id, payload, zone_id)
+            .await?;
+        crate::storage::replace_cf_dns_record_stranding_old(
+            &self.db,
+            service_id,
+            (&id, zone_id),
+            (old_id, old_zone),
+        )
+        .await?;
+        tracing::warn!(
+            service_id,
+            record_id = %id,
+            zone_id,
+            stranded_record_id = %old_id,
+            stranded_zone_id = %old_zone,
+            "cf record placed in a managed zone; the old one is stranded in a zone that is no longer managed"
+        );
+        Ok(())
+    }
+
+    /// Give a service with no record in `zone_id` one there, and return its
+    /// ID: a record marked for the service is adopted before any create, with
+    /// no flag needed, and `adopt_existing` adopts one holding the name.
+    async fn place_cf_record(
+        &self,
+        client: &crate::integrations::cloudflare::CloudflareClient,
+        service_id: &str,
+        payload: &crate::integrations::cloudflare::DnsRecordPayload,
+        zone_id: &str,
+    ) -> Result<String, ReconcileError> {
         if let Some(comment) = &payload.comment
             && let Some(record) = client
-                .find_record_by_marker(comment)
+                .find_record_by_marker(zone_id, comment)
                 .await
-                .map_err(|e| ReconcileError::External(e.into()))?
+                .map_err(cf_external)?
         {
             tracing::info!(service_id, record_id = %record.id, "cf record adopted by marker");
-            crate::storage::set_cf_dns_record(&self.db, service_id, &record.id).await?;
-            if !cf_record_matches(&record, &payload) {
+            if !cf_record_matches(&record, payload) {
                 tracing::info!(service_id, record_id = %record.id, "cf record drifted, updating");
                 client
-                    .update_record(&record.id, &payload)
+                    .update_record(zone_id, &record.id, payload)
                     .await
-                    .map_err(|e| ReconcileError::External(e.into()))?;
+                    .map_err(cf_external)?;
             }
-            return Ok(());
+            return Ok(record.id);
         }
 
-        match client.create_record(&payload).await {
+        match client.create_record(zone_id, payload).await {
             Ok(record) => {
-                tracing::info!(service_id, record_id = %record.id, "cf record created");
-                crate::storage::set_cf_dns_record(&self.db, service_id, &record.id).await?;
-                Ok(())
+                tracing::info!(service_id, record_id = %record.id, zone_id, "cf record created");
+                Ok(record.id)
             }
             Err(err) if self.options.adopt_existing => {
                 let record = client
-                    .find_record_by_name(&payload.name)
+                    .find_record_by_name(zone_id, &payload.name)
                     .await
-                    .map_err(|e| ReconcileError::External(e.into()))?
+                    .map_err(cf_external)?
                     .ok_or_else(|| ReconcileError::External(anyhow::anyhow!(err)))?;
                 if let Some(owner) = record.marker_owner()
                     && owner != service_id
@@ -810,13 +915,12 @@ impl Reconciler {
                 }
                 tracing::info!(service_id, record_id = %record.id, "cf record adopted by hostname");
                 client
-                    .update_record(&record.id, &payload)
+                    .update_record(zone_id, &record.id, payload)
                     .await
-                    .map_err(|e| ReconcileError::External(e.into()))?;
-                crate::storage::set_cf_dns_record(&self.db, service_id, &record.id).await?;
-                Ok(())
+                    .map_err(cf_external)?;
+                Ok(record.id)
             }
-            Err(err) => Err(ReconcileError::External(err.into())),
+            Err(err) => Err(cf_external(err)),
         }
     }
 
@@ -1044,6 +1148,7 @@ impl Reconciler {
         self.sweep_orphan_gatus_files(expected_gatus_files).await;
         let npm_failed = self.sweep_pending_npm_removals(npm_ctx, report).await;
         self.sweep_pending_cf_removals(report).await;
+        self.sweep_stranded_cf_records(report).await;
         self.sweep_and_check_caddy(report).await;
         npm_failed
     }
@@ -1387,7 +1492,11 @@ impl Reconciler {
         };
         let now = self.clock.now();
 
-        for (service_id, record_id, last_seen) in pending {
+        for (service_id, record_id, zone_id, last_seen) in pending {
+            if !client.manages(&zone_id) {
+                // Never written to: the zone is no longer managed.
+                continue;
+            }
             if !past_grace(last_seen, now) {
                 // Still within grace (a removal that landed just before this
                 // sweep); a later sweep will pick it up.
@@ -1399,7 +1508,7 @@ impl Reconciler {
             {
                 continue;
             }
-            match client.delete_record(&record_id).await {
+            match client.delete_record(&zone_id, &record_id).await {
                 Ok(()) => {
                     tracing::info!(service_id, record_id = %record_id, "pending cf record deleted");
                     if let Err(err) =
@@ -1416,6 +1525,70 @@ impl Reconciler {
                     tracing::warn!(service_id, record_id = %record_id, error = %err, "pending cf record delete failed");
                     report.failed += 1;
                 }
+            }
+        }
+    }
+
+    /// Delete every stranded record whose zone is managed again, and forget
+    /// it. A record Cloudflare no longer has counts as deleted. One a mapping
+    /// or pending removal holds again, as when a zone move adopted it by its
+    /// marker, is forgotten without a delete.
+    async fn sweep_stranded_cf_records(&self, report: &mut ResyncReport) {
+        let stranded = match crate::storage::list_stranded_cf_records(&self.db).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not list stranded cf records");
+                report.failed += 1;
+                return;
+            }
+        };
+        let Some(client) = &self.cloudflare else {
+            return;
+        };
+        for (service_id, record_id, zone_id) in stranded {
+            if !client.manages(&zone_id) {
+                continue;
+            }
+            match crate::storage::cf_record_in_use(&self.db, &record_id, &zone_id).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::info!(service_id, record_id = %record_id, zone_id = %zone_id, "stranded cf record is in use again; forgetting it");
+                    self.forget_stranded_cf_record(&record_id, &zone_id, report)
+                        .await;
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(service_id, record_id = %record_id, error = %err, "could not check a stranded cf record");
+                    report.failed += 1;
+                    continue;
+                }
+            }
+            match client.delete_record(&zone_id, &record_id).await {
+                Ok(()) => {
+                    tracing::info!(service_id, record_id = %record_id, zone_id = %zone_id, "stranded cf record deleted: its zone is managed again");
+                    self.forget_stranded_cf_record(&record_id, &zone_id, report)
+                        .await;
+                }
+                Err(err) => {
+                    // The row stays, so the next sweep retries.
+                    tracing::warn!(service_id, record_id = %record_id, error = %err, "stranded cf record delete failed");
+                    report.failed += 1;
+                }
+            }
+        }
+    }
+
+    async fn forget_stranded_cf_record(
+        &self,
+        record_id: &str,
+        zone_id: &str,
+        report: &mut ResyncReport,
+    ) {
+        match crate::storage::delete_stranded_cf_record(&self.db, record_id, zone_id).await {
+            Ok(()) => report.repaired += 1,
+            Err(err) => {
+                tracing::warn!(record_id, error = %err, "failed to forget a stranded cf record");
+                report.failed += 1;
             }
         }
     }
@@ -1509,40 +1682,70 @@ impl Reconciler {
         let Some(client) = &self.cloudflare else {
             return Ok(false);
         };
-        let Some(record_id) = crate::storage::get_cf_dns_record(&self.db, service_id).await? else {
+        let Some((record_id, stored_zone)) =
+            crate::storage::get_cf_dns_record(&self.db, service_id).await?
+        else {
             return Ok(false);
         };
         if self.options.dry_run {
             tracing::debug!(service_id, record_id = %record_id, "dry-run: would verify cf record");
             return Ok(false);
         }
-
-        let zone = client
-            .zone()
-            .await
-            .map_err(|e| ReconcileError::External(e.into()))?;
+        let zones = client.zones().await.map_err(cf_external)?;
+        let zone = match zones.for_labels(dns) {
+            Ok(zone) => zone,
+            Err(reason) => {
+                warn_cf_zone_label(service_id, &reason);
+                return Ok(false);
+            }
+        };
         let payload = crate::integrations::cloudflare::dns_payload(dns, &zone.name, service_id);
+        if !client.manages(&stored_zone) {
+            // No apply has replaced it since its zone left the configuration.
+            self.replace_unmanaged_cf_record(
+                client,
+                service_id,
+                &payload,
+                (&record_id, &stored_zone),
+                &zone.id,
+            )
+            .await?;
+            return Ok(true);
+        }
+        if stored_zone != zone.id {
+            // A zone move an apply did not finish.
+            self.move_cf_record(
+                client,
+                service_id,
+                &payload,
+                (&record_id, &stored_zone),
+                &zone.id,
+            )
+            .await?;
+            return Ok(true);
+        }
         let existing = client
-            .get_record(&record_id)
+            .get_record(&zone.id, &record_id)
             .await
-            .map_err(|e| ReconcileError::External(e.into()))?;
+            .map_err(cf_external)?;
 
         match existing {
             None => {
                 tracing::info!(service_id, "cf record missing, recreating");
                 let created = client
-                    .create_record(&payload)
+                    .create_record(&zone.id, &payload)
                     .await
-                    .map_err(|e| ReconcileError::External(e.into()))?;
-                crate::storage::set_cf_dns_record(&self.db, service_id, &created.id).await?;
+                    .map_err(cf_external)?;
+                crate::storage::set_cf_dns_record(&self.db, service_id, &created.id, &zone.id)
+                    .await?;
                 Ok(true)
             }
             Some(found) if !cf_record_matches(&found, &payload) => {
                 tracing::info!(service_id, "cf record drifted, updating");
                 client
-                    .update_record(&record_id, &payload)
+                    .update_record(&zone.id, &record_id, &payload)
                     .await
-                    .map_err(|e| ReconcileError::External(e.into()))?;
+                    .map_err(cf_external)?;
                 Ok(true)
             }
             Some(_) => Ok(false),
@@ -1590,13 +1793,56 @@ impl Reconciler {
     /// is acked so the snapshot is durable even when the external reconcile is
     /// deferred.  `removed_last_seen` is captured here because `upsert_snapshot`
     /// deletes those rows.
+    /// The services `snap` asks for, with the server's own label check on top
+    /// of the parser's: a `cf.dns` label set whose zone label names no
+    /// managed zone is invalid, so it is dropped as an unparsable one is, and
+    /// a container that asked for nothing else is no service. When the zones
+    /// cannot be read now, the labels are kept as they are, and the DNS
+    /// reconcile fails and retries rather than taking a zone for unknown.
+    async fn intended_services(
+        &self,
+        snap: &Snapshot,
+    ) -> Vec<crate::integrations::intended::IntendedService> {
+        let mut intended =
+            crate::integrations::intended::intended_services(&snap.machine_id, &snap.containers);
+        let names_a_zone = |service: &crate::integrations::intended::IntendedService| {
+            service
+                .labels
+                .cf_dns
+                .as_ref()
+                .is_some_and(|dns| dns.zone.is_some())
+        };
+        let Some(client) = &self.cloudflare else {
+            return intended;
+        };
+        if !intended.iter().any(names_a_zone) {
+            return intended;
+        }
+        let zones = match client.zones().await {
+            Ok(zones) => zones,
+            Err(err) => {
+                tracing::warn!(error = %err, "cannot read the Cloudflare zones to check zone labels");
+                return intended;
+            }
+        };
+        for service in &mut intended {
+            if let Some(dns) = &service.labels.cf_dns
+                && let Err(reason) = zones.for_labels(dns)
+            {
+                warn_cf_zone_label(&service.service_id, &reason);
+                service.labels.cf_dns = None;
+            }
+        }
+        intended.retain(|service| crate::integrations::intended::has_intent(&service.labels));
+        intended
+    }
+
     async fn persist_inner(
         &self,
         snap: &Snapshot,
         now: i64,
     ) -> Result<Vec<RemovedService>, ReconcileError> {
-        let intended =
-            crate::integrations::intended::intended_services(&snap.machine_id, &snap.containers);
+        let intended = self.intended_services(snap).await;
         let current_ids = intended
             .iter()
             .map(|service| service.service_id.clone())
@@ -1658,9 +1904,9 @@ impl Reconciler {
                 .or_default()
                 .push((npm_index, npm_id));
         }
-        let mut cf_by_service: HashMap<String, String> = HashMap::new();
-        for (service_id, record_id) in cf_records {
-            cf_by_service.insert(service_id, record_id);
+        let mut cf_by_service: HashMap<String, (String, String)> = HashMap::new();
+        for (service_id, record_id, zone_id) in cf_records {
+            cf_by_service.insert(service_id, (record_id, zone_id));
         }
         let mut caddy_by_service: HashMap<String, Vec<(i64, Vec<String>)>> = HashMap::new();
         for (service_id, caddy_index, hosts) in caddy_routes {
@@ -1721,8 +1967,7 @@ impl Reconciler {
         removed: Vec<RemovedService>,
         ingested_at: i64,
     ) -> Result<(), ReconcileError> {
-        let intended =
-            crate::integrations::intended::intended_services(&snap.machine_id, &snap.containers);
+        let intended = self.intended_services(snap).await;
         let machine = snap.machine_id.as_str().to_string();
         let intent_hash = snapshot_intent_hash(&snap.forward_host, &snap.containers);
 
@@ -1944,14 +2189,17 @@ impl Reconciler {
         // pending-removal sweep retries it.  The cf_dns_records mapping has
         // already been cascade-deleted, so that table is the only durable
         // record of what to delete.
+        // A record in a zone that is no longer managed is never deleted: it
+        // stays pending, where the audit lists it.
         for rs in &removed {
-            let Some(record_id) = &rs.cf_record else {
+            let Some((record_id, zone_id)) = &rs.cf_record else {
                 continue;
             };
             let delete_now = due(rs);
             let deleted = if delete_now {
                 match &self.cloudflare {
-                    Some(client) => match client.delete_record(record_id).await {
+                    Some(client) if !client.manages(zone_id) => false,
+                    Some(client) => match client.delete_record(zone_id, record_id).await {
                         Ok(()) => {
                             tracing::info!(service_id = %rs.service_id, record_id = %record_id, "cf record deleted");
                             true
@@ -1972,6 +2220,7 @@ impl Reconciler {
                     &self.db,
                     &rs.service_id,
                     record_id,
+                    zone_id,
                     rs.last_seen,
                 )
                 .await?;
@@ -2014,11 +2263,16 @@ impl Reconciler {
             // record must never be deleted, and its record_id must be restored
             // (the cf_dns_records mapping was cascade-deleted too) so reconcile
             // updates the existing DNS record instead of creating a duplicate.
-            if let Some(record_id) =
+            if let Some((record_id, zone_id)) =
                 crate::storage::get_pending_cf_removal(&self.db, &service.service_id).await?
             {
-                crate::storage::set_cf_dns_record(&self.db, &service.service_id, &record_id)
-                    .await?;
+                crate::storage::set_cf_dns_record(
+                    &self.db,
+                    &service.service_id,
+                    &record_id,
+                    &zone_id,
+                )
+                .await?;
             }
             crate::storage::delete_pending_cf_removal(&self.db, &service.service_id).await?;
 
@@ -2160,24 +2414,51 @@ impl Reconciler {
     }
 
     /// Reconcile (or delete) the Cloudflare DNS record for a single service.
+    /// A `cf.dns` label set naming no managed zone is invalid, so the service
+    /// is handled as one with no valid `cf.dns` labels.
     async fn reconcile_cf_for_service(
         &self,
         service: &crate::integrations::intended::IntendedService,
     ) -> Result<(), ReconcileError> {
+        let service_id = service.service_id.as_str();
         if let Some(dns) = &service.labels.cf_dns {
-            return self.reconcile_cloudflare(&service.service_id, dns).await;
-        }
-        if let Some(record_id) =
-            crate::storage::get_cf_dns_record(&self.db, &service.service_id).await?
-        {
-            tracing::info!(service_id = %service.service_id, record_id = %record_id, "cf record deleted");
-            if let Some(client) = &self.cloudflare {
-                client
-                    .delete_record(&record_id)
-                    .await
-                    .map_err(|err| ReconcileError::External(err.into()))?;
+            let Some(client) = &self.cloudflare else {
+                tracing::warn!(
+                    service_id,
+                    "Cloudflare DNS labels present but Cloudflare client is not configured"
+                );
+                return Ok(());
+            };
+            let zones = client.zones().await.map_err(cf_external)?;
+            match zones.for_labels(dns) {
+                Ok(zone) => {
+                    return self
+                        .reconcile_cloudflare(client, service_id, dns, zone)
+                        .await;
+                }
+                Err(reason) => warn_cf_zone_label(service_id, &reason),
             }
-            crate::storage::delete_cf_dns_record(&self.db, &service.service_id).await?;
+        }
+        if let Some((record_id, zone_id)) =
+            crate::storage::get_cf_dns_record(&self.db, service_id).await?
+        {
+            if let Some(client) = &self.cloudflare {
+                if !client.manages(&zone_id) {
+                    tracing::warn!(
+                        service_id,
+                        record_id = %record_id,
+                        zone_id = %zone_id,
+                        "cf record is in a zone that is no longer managed; leaving it untouched"
+                    );
+                    return Ok(());
+                }
+                client
+                    .delete_record(&zone_id, &record_id)
+                    .await
+                    .map_err(cf_external)?;
+            }
+            tracing::info!(service_id, record_id = %record_id, "cf record deleted");
+            crate::storage::delete_cf_dns_record(&self.db, service_id).await?;
         }
         Ok(())
     }
@@ -2281,3 +2562,6 @@ mod tests;
 
 #[cfg(test)]
 mod caddy_tests;
+
+#[cfg(test)]
+mod cf_zone_tests;

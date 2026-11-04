@@ -8,11 +8,11 @@ Caddy runs beside NPM as a second reverse proxy, chosen per service.
 
 ## Status
 
-**v1.2.0 is the current stable release.** It adds Caddy as a second reverse
-proxy, ownership markers on every managed resource, and the `audit`, `backup`
-and `healthcheck` subcommands. See the [v1.2.0 release notes](https://github.com/BattermanZ/DocktorNet/releases/tag/v1.2.0)
+**v1.3.0 is the current stable release.** One server can now manage DNS
+records in several Cloudflare zones, and the backup script saves every managed
+zone. See the [v1.3.0 release notes](https://github.com/BattermanZ/DocktorNet/releases/tag/v1.3.0)
 and the [changelog](CHANGELOG.md), whose "After upgrading" section lists the
-steps an upgrade from 1.1.0 needs.
+steps an upgrade from 1.2.0 needs.
 
 ## Why Docktornet Is Technically Interesting
 
@@ -258,6 +258,16 @@ A single DNS record per container (not indexed).
 | `docktornet.cf.dns.name` | yes | string | — | `flowsync` | Record name (zone is appended automatically). |
 | `docktornet.cf.dns.target` | yes | string | — | `home.example.com` | CNAME target (must be a full domain). |
 | `docktornet.cf.dns.proxied` | yes | bool | — | `true` | Whether the record is proxied through Cloudflare. |
+| `docktornet.cf.dns.zone` | no | string | the default zone | `example.org` | The managed zone the record goes in, by name, ignoring case and a trailing dot. A name that is not a managed zone is a label error, and no record is created. |
+
+The server manages DNS in the zone `DOCKTORNET_CF_ZONE_ID` names, the default
+zone, and in each zone `DOCKTORNET_CF_EXTRA_ZONE_IDS` lists. Changing a
+container's zone label creates its record in the new zone and deletes the old
+one in the same update, with no grace period. A record stored in a zone that is
+taken out of the configuration is never written to again; `audit` lists it
+under `unmanaged_zone`. A running container whose record sits in such a zone
+gets a new one in the managed zone its labels ask for, and the server deletes
+the old one once its zone is managed again.
 
 ### Gatus monitors (`docktornet.gatus.<index>.*`)
 

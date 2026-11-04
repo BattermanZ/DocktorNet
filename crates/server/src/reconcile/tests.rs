@@ -412,7 +412,7 @@ async fn a_removal_only_a_replaced_snapshot_carried_lands_in_pending_removals() 
     let reconciler = gatus_reconciler(pool.clone(), &dir.path().join("gatus"));
     push(&reconciler, 1, vec![gatus_entry("x")]).await;
     storage::set_npm_host(&pool, "m1/x", 0, 50).await.unwrap();
-    storage::set_cf_dns_record(&pool, "m1/x", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/x", "rec-1", "z")
         .await
         .unwrap();
 
@@ -433,7 +433,7 @@ async fn a_removal_only_a_replaced_snapshot_carried_lands_in_pending_removals() 
     );
     assert_eq!(
         storage::list_pending_cf_removals(&pool).await.unwrap(),
-        vec![("m1/x".to_string(), "rec-1".to_string(), 1)]
+        vec![("m1/x".to_string(), "rec-1".to_string(), "z".to_string(), 1)]
     );
 }
 
@@ -481,7 +481,7 @@ async fn a_removal_only_a_replaced_snapshot_carried_is_deleted_past_grace() {
     );
     push(&reconciler, 1, vec![gatus_entry("x")]).await;
     storage::set_npm_host(&pool, "m1/x", 0, 50).await.unwrap();
-    storage::set_cf_dns_record(&pool, "m1/x", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/x", "rec-1", "z")
         .await
         .unwrap();
 
@@ -625,7 +625,7 @@ async fn a_service_back_in_the_newest_snapshot_keeps_its_resources() {
         .await
         .unwrap();
     storage::set_npm_host(&pool, "m1/x", 0, 50).await.unwrap();
-    storage::set_cf_dns_record(&pool, "m1/x", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/x", "rec-1", "z")
         .await
         .unwrap();
 
@@ -650,7 +650,7 @@ async fn a_service_back_in_the_newest_snapshot_keeps_its_resources() {
     );
     assert_eq!(
         storage::get_cf_dns_record(&pool, "m1/x").await.unwrap(),
-        Some("rec-1".to_string())
+        Some(("rec-1".to_string(), "z".to_string()))
     );
     assert!(
         storage::list_pending_npm_removals(&pool)
@@ -673,7 +673,7 @@ async fn a_service_that_returns_and_leaves_again_while_coalesced_keeps_its_grace
     let reconciler = gatus_reconciler(pool.clone(), &dir.path().join("gatus"));
     push(&reconciler, 1, vec![gatus_entry("x")]).await;
     storage::set_npm_host(&pool, "m1/x", 0, 50).await.unwrap();
-    storage::set_cf_dns_record(&pool, "m1/x", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/x", "rec-1", "z")
         .await
         .unwrap();
     // x leaves: its removal waits out the grace period from t=1.
@@ -701,7 +701,7 @@ async fn a_service_that_returns_and_leaves_again_while_coalesced_keeps_its_grace
     );
     assert_eq!(
         storage::list_pending_cf_removals(&pool).await.unwrap(),
-        vec![("m1/x".to_string(), "rec-1".to_string(), 20)]
+        vec![("m1/x".to_string(), "rec-1".to_string(), "z".to_string(), 20)]
     );
 }
 
@@ -718,7 +718,7 @@ async fn sweep_deletes_what_a_running_service_without_intent_left_behind() {
         .await
         .unwrap();
     storage::set_npm_host(&pool, "m1/x", 0, 50).await.unwrap();
-    storage::set_cf_dns_record(&pool, "m1/x", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/x", "rec-1", "z")
         .await
         .unwrap();
     let malformed = ContainerEntry {
@@ -752,7 +752,7 @@ async fn later_pushes_of_a_service_without_intent_leave_its_grace_period_alone()
         .await
         .unwrap();
     storage::set_npm_host(&pool, "m1/x", 0, 50).await.unwrap();
-    storage::set_cf_dns_record(&pool, "m1/x", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/x", "rec-1", "z")
         .await
         .unwrap();
     std::fs::create_dir_all(&gatus_dir).unwrap();
@@ -890,7 +890,7 @@ async fn sweep_keeps_a_pending_removal_of_a_service_that_is_back() {
     storage::add_pending_npm_removal(&pool, "m1/x", 0, 50, 1)
         .await
         .unwrap();
-    storage::add_pending_cf_removal(&pool, "m1/x", "rec-1", 1)
+    storage::add_pending_cf_removal(&pool, "m1/x", "rec-1", "z", 1)
         .await
         .unwrap();
     reconciler.set_now(1 + GATUS_REMOVAL_GRACE_SECS + 60);
@@ -1624,7 +1624,7 @@ async fn pending_removal_sweep_deletes_cf_record_without_full_resync() {
     )
     .await
     .unwrap();
-    storage::set_cf_dns_record(&pool, "m1/app", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/app", "rec-1", "z")
         .await
         .unwrap();
     push(&reconciler, 31, vec![]).await;
@@ -1636,7 +1636,12 @@ async fn pending_removal_sweep_deletes_cf_record_without_full_resync() {
     .await;
     assert_eq!(
         storage::list_pending_cf_removals(&pool).await.unwrap(),
-        vec![("m1/app".to_string(), "rec-1".to_string(), 1)],
+        vec![(
+            "m1/app".to_string(),
+            "rec-1".to_string(),
+            "z".to_string(),
+            1
+        )],
         "no later snapshot names the service, so the record waits in pending"
     );
 
@@ -1859,6 +1864,7 @@ async fn npm_forwards_to_each_machines_own_address() {
         crate::integrations::cloudflare::CloudflareClient::new(crate::config::CloudflareConfig {
             api_token: "t".into(),
             zone_id: "z".into(),
+            extra_zone_ids: Vec::new(),
         });
 
     let reconciler = Reconciler::with_clients(
@@ -2273,6 +2279,7 @@ async fn npm_adopts_existing_host_when_create_conflicts() {
         crate::integrations::cloudflare::CloudflareClient::new(crate::config::CloudflareConfig {
             api_token: "t".into(),
             zone_id: "z".into(),
+            extra_zone_ids: Vec::new(),
         });
 
     let reconciler = Reconciler::with_clients(
@@ -2520,7 +2527,7 @@ async fn publish_then_drop(reconciler: &Reconciler, taken_at: u64, left_at: u64)
     storage::set_npm_host(reconciler.pool(), "m1/app", 0, 50)
         .await
         .unwrap();
-    storage::set_cf_dns_record(reconciler.pool(), "m1/app", "rec-1")
+    storage::set_cf_dns_record(reconciler.pool(), "m1/app", "rec-1", "z")
         .await
         .unwrap();
     push_stamped(reconciler, left_at, vec![]).await;
@@ -2712,6 +2719,7 @@ fn test_clients(
         crate::integrations::cloudflare::CloudflareClient::new(crate::config::CloudflareConfig {
             api_token: "t".into(),
             zone_id: "z".into(),
+            extra_zone_ids: Vec::new(),
         });
     (npm, cf)
 }
@@ -2735,6 +2743,7 @@ fn test_clients_with_cf(
         crate::config::CloudflareConfig {
             api_token: "t".into(),
             zone_id: "z".into(),
+            extra_zone_ids: Vec::new(),
         },
         cf_base,
     );
@@ -2790,7 +2799,7 @@ async fn cf_record_deleted_when_service_removed_past_grace() {
     storage::upsert_snapshot(&pool, &snap, snap.taken_at as i64)
         .await
         .unwrap();
-    storage::set_cf_dns_record(&pool, "m1/app", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/app", "rec-1", "z")
         .await
         .unwrap();
 
@@ -2861,7 +2870,7 @@ async fn cf_record_deferred_to_pending_when_service_absent_within_grace() {
     storage::upsert_snapshot(&pool, &snap, snap.taken_at as i64)
         .await
         .unwrap();
-    storage::set_cf_dns_record(&pool, "m1/app", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/app", "rec-1", "z")
         .await
         .unwrap();
 
@@ -2881,7 +2890,12 @@ async fn cf_record_deferred_to_pending_when_service_absent_within_grace() {
     delete.assert_async().await;
     assert_eq!(
         storage::list_pending_cf_removals(&pool).await.unwrap(),
-        vec![("m1/app".to_string(), "rec-1".to_string(), 100)],
+        vec![(
+            "m1/app".to_string(),
+            "rec-1".to_string(),
+            "z".to_string(),
+            100
+        )],
         "the record must be recorded for a later sweep, carrying its last_seen"
     );
 }
@@ -2913,7 +2927,7 @@ async fn full_resync_prunes_pending_cf_removal_past_grace() {
     );
 
     // A pending removal whose last_seen is far in the past (well past grace).
-    storage::add_pending_cf_removal(&pool, "m1/app", "rec-1", 1)
+    storage::add_pending_cf_removal(&pool, "m1/app", "rec-1", "z", 1)
         .await
         .unwrap();
 
@@ -2998,7 +3012,7 @@ async fn cf_record_mapping_restored_when_service_reappears_within_grace() {
     // A pending removal left over from a brief disappearance.  The
     // cf_dns_records mapping is already gone (cascade-deleted), so the
     // pending row is the only durable record of record id rec-1.
-    storage::add_pending_cf_removal(&pool, "m1/app", "rec-1", 100)
+    storage::add_pending_cf_removal(&pool, "m1/app", "rec-1", "z", 100)
         .await
         .unwrap();
 
@@ -3025,7 +3039,7 @@ async fn cf_record_mapping_restored_when_service_reappears_within_grace() {
     // is cleared.
     assert_eq!(
         storage::get_cf_dns_record(&pool, "m1/app").await.unwrap(),
-        Some("rec-1".to_string())
+        Some(("rec-1".to_string(), "z".to_string()))
     );
     assert!(
         storage::list_pending_cf_removals(&pool)
@@ -3101,7 +3115,7 @@ async fn cf_reconcile_skips_update_when_record_in_sync() {
     storage::upsert_snapshot(&pool, &snap, snap.taken_at as i64)
         .await
         .unwrap();
-    storage::set_cf_dns_record(&pool, "m1/app", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/app", "rec-1", "z")
         .await
         .unwrap();
 
@@ -3140,7 +3154,7 @@ async fn cf_record_deleted_when_a_running_container_drops_its_cf_labels() {
     )
     .await
     .unwrap();
-    storage::set_cf_dns_record(&pool, "m1/app", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/app", "rec-1", "z")
         .await
         .unwrap();
 
@@ -4744,7 +4758,7 @@ async fn cf_create_writes_ownership_marker() {
     create.assert_async().await;
     assert_eq!(
         storage::get_cf_dns_record(&pool, "m1/app").await.unwrap(),
-        Some("rec-1".to_string())
+        Some(("rec-1".to_string(), "z".to_string()))
     );
 }
 
@@ -4783,7 +4797,7 @@ async fn full_resync_writes_missing_cf_marker_once() {
     storage::upsert_snapshot(&pool, &snap, snap.taken_at as i64)
         .await
         .unwrap();
-    storage::set_cf_dns_record(&pool, "m1/app", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/app", "rec-1", "z")
         .await
         .unwrap();
 
@@ -4848,7 +4862,7 @@ async fn full_resync_counts_a_recreated_cf_record_as_repaired() {
     storage::upsert_snapshot(&pool, &snap, snap.taken_at as i64)
         .await
         .unwrap();
-    storage::set_cf_dns_record(&pool, "m1/app", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/app", "rec-1", "z")
         .await
         .unwrap();
 
@@ -4923,7 +4937,7 @@ async fn full_resync_fetches_the_cf_zone_once_for_two_services() {
         .await
         .unwrap();
     for name in ["app", "web"] {
-        storage::set_cf_dns_record(&pool, &format!("m1/{name}"), &format!("rec-{name}"))
+        storage::set_cf_dns_record(&pool, &format!("m1/{name}"), &format!("rec-{name}"), "z")
             .await
             .unwrap();
     }
@@ -4994,7 +5008,7 @@ async fn seed_published_app(pool: &Db) {
         .await
         .unwrap();
     storage::set_npm_host(pool, "m1/app", 0, 50).await.unwrap();
-    storage::set_cf_dns_record(pool, "m1/app", "rec-1")
+    storage::set_cf_dns_record(pool, "m1/app", "rec-1", "z")
         .await
         .unwrap();
 }
@@ -5179,7 +5193,7 @@ async fn cf_adopts_marked_record_without_create_or_flag() {
     update.assert_async().await;
     assert_eq!(
         storage::get_cf_dns_record(&pool, "m1/app").await.unwrap(),
-        Some("rec-9".to_string())
+        Some(("rec-9".to_string(), "z".to_string()))
     );
 }
 
@@ -5251,7 +5265,7 @@ async fn cf_hostname_adoption_writes_the_marker() {
     update.assert_async().await;
     assert_eq!(
         storage::get_cf_dns_record(&pool, "m1/app").await.unwrap(),
-        Some("rec-5".to_string())
+        Some(("rec-5".to_string(), "z".to_string()))
     );
 }
 
@@ -5285,8 +5299,10 @@ async fn cf_hostname_adoption_refuses_a_record_marked_for_another_service() {
         .await
         .unwrap();
 
+    let client = reconciler.cloudflare.clone().unwrap();
+    let zones = client.zones().await.unwrap();
     let err = reconciler
-        .reconcile_cloudflare("m1/app", &dns)
+        .reconcile_cloudflare(&client, "m1/app", &dns, zones.default_zone())
         .await
         .unwrap_err();
 
@@ -5351,7 +5367,7 @@ async fn cf_record_for_a_too_long_service_id_is_created_without_comment() {
         storage::get_cf_dns_record(&pool, &format!("m1/{container}"))
             .await
             .unwrap(),
-        Some("rec-1".to_string())
+        Some(("rec-1".to_string(), "z".to_string()))
     );
 }
 
@@ -5374,7 +5390,7 @@ async fn dry_run_writes_no_cf_marker() {
     storage::upsert_snapshot(&pool, &snap, snap.taken_at as i64)
         .await
         .unwrap();
-    storage::set_cf_dns_record(&pool, "m1/app", "rec-1")
+    storage::set_cf_dns_record(&pool, "m1/app", "rec-1", "z")
         .await
         .unwrap();
 

@@ -137,6 +137,11 @@ async fn serve() -> Result<()> {
         cfg.cloudflare.clone(),
         cfg.cloudflare_api_url.as_str(),
     );
+    // Rows stored before zones were recorded lived in the default zone. This
+    // needs only the configuration, so it runs even when the zone check below
+    // stops the server.
+    docktornet_server::storage::fill_cf_zone_ids(&pool, &cfg.cloudflare.zone_id).await?;
+    check_cloudflare_zones(&cloudflare).await?;
     let reconciler = docktornet_server::reconcile::Reconciler::with_clients(
         pool,
         docktornet_server::reconcile::ReconcileOptions {
@@ -188,6 +193,28 @@ async fn serve() -> Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+/// Read every managed zone's name before serving. A token that cannot read a
+/// zone, or two zones with one name, stop the server, naming the zone. When
+/// Cloudflare is only out of reach, the server starts anyway and reads the
+/// zones again on the first DNS reconcile, as it did with a single zone.
+async fn check_cloudflare_zones(
+    cloudflare: &docktornet_server::integrations::cloudflare::CloudflareClient,
+) -> Result<()> {
+    match cloudflare.zones().await {
+        Ok(zones) => {
+            for zone in zones.all() {
+                info!(zone_id = %zone.id, zone = %zone.name, "managing Cloudflare zone");
+            }
+            Ok(())
+        }
+        Err(err) if err.is_definitive() => Err(err.into()),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the Cloudflare zones at startup; retrying on the next DNS reconcile");
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

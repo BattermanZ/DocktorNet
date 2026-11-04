@@ -59,7 +59,7 @@ Cloudflare.
 3) Read the result. The agent polls every 5s.
    - NPM: `T=$(curl -s -X POST 127.0.0.1:18081/api/tokens -H 'Content-Type: application/json' -d '{"identity":"dev@example.com","secret":"dev-npm-password"}' | jq -r .token); curl -s 127.0.0.1:18081/api/nginx/proxy-hosts -H "Authorization: Bearer $T"`, and the proxy itself: `curl -H 'Host: whoami.dev.test' 127.0.0.1:18080`
    - Caddy: `docker compose -f deploy/dev.compose.yaml exec caddy curl -s localhost:2019/id/docktornet/handle/0/routes` lists the anchor's routes (the admin port is not published), and the proxy itself: `curl -H 'Host: whoami.dev.test' 127.0.0.1:18087`
-   - Cloudflare stub: `curl -s 127.0.0.1:18086/_stub/records`
+   - Cloudflare stub: `curl -s 127.0.0.1:18086/_stub/records`. It serves two zones: `dev-zone` (`dev.test`), the server's default zone, and `dev-zone-2` (`other.test`), which `docktornet.cf.dns.zone=other.test` picks.
    - Gatus: `ls dev-data/gatus-config` and `curl -s 127.0.0.1:18085/api/v1/endpoints/statuses`
    - Server log: `docker compose -f deploy/dev.compose.yaml logs docktornet-server`
 4) Remove: `docker compose -f deploy/dev.compose.yaml exec dind docker rm -f whoami`. Deletions wait out the 300s grace period. Pending removals then drain within a minute: the pending-removal sweep runs every 60s, and this stack's full resync, every 30s, sweeps too. Gatus drops the monitor at its next 30s config check. Rerun the step 3 reads: the proxy host, the anchor's Caddy route, the stub record, the `devbox__whoami--*.yaml` file and the Gatus endpoint are gone.
@@ -102,7 +102,7 @@ adds none.
 ## Releasing
 
 A release is cut by hand, in this order. The version is bare, as in `1.2.0`;
-the tag and the GitHub Release add the `v`. No image is published.
+the tag and the GitHub Release add the `v`.
 
 1. On `development`, set the version in every `crates/*/Cargo.toml` and let
    `cargo check` carry it into `Cargo.lock`. Rename `## Unreleased` to
@@ -131,6 +131,8 @@ the tag and the GitHub Release add the `v`. No image is published.
 6. Merge `development` into `main`, create the annotated tag `v<version>` on
    that merge, push both with `git push origin main v<version>`, and publish
    the draft with `gh release edit v<version> --draft=false --latest`.
+7. Build both images from a clean checkout of the tag and push them to the
+   private registry, as `AGENTS.local.md` says. No public registry gets them.
 
 A tag is never moved and a published version is never replaced. A release found
 broken is fixed by the next patch version.

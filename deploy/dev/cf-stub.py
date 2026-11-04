@@ -5,7 +5,10 @@ type, name or exact comment, create, update, get, delete) with Cloudflare's
 response envelope, keeps records in memory, and logs every write. A list is
 always one page. It also answers the token check and the zone settings read
 that scripts/backup_external_state.sh makes.
-GET /_stub/records lists what it holds.
+
+It serves every zone CF_STUB_ZONES lists, as comma-separated id=name pairs.
+Each zone holds its own records, and a name is unique within its zone.
+GET /_stub/records lists what it holds, each record with its zone_id.
 
 Standard library only, so it runs on a stock python image.
 """
@@ -20,17 +23,21 @@ from threading import Lock
 from urllib.parse import parse_qs, urlparse
 
 TOKEN = os.environ.get("CF_STUB_TOKEN", "dev-cf-token")
-ZONE_ID = os.environ.get("CF_STUB_ZONE_ID", "dev-zone")
-ZONE_NAME = os.environ.get("CF_STUB_ZONE_NAME", "dev.test")
+ZONES = dict(
+    pair.strip().split("=", 1)
+    for pair in os.environ.get("CF_STUB_ZONES", "dev-zone=dev.test").split(",")
+    if pair.strip()
+)
 PORT = int(os.environ.get("CF_STUB_PORT", "8080"))
 
 TOKEN_VERIFY_PATH = "/client/v4/user/tokens/verify"
-ZONE_SETTINGS_PATH = re.compile(rf"^/client/v4/zones/{re.escape(ZONE_ID)}/settings$")
-RECORD_LIST_PATH = re.compile(rf"^/client/v4/zones/{re.escape(ZONE_ID)}/dns_records/?$")
-RECORD_ITEM_PATH = re.compile(rf"^/client/v4/zones/{re.escape(ZONE_ID)}/dns_records/([^/]+)$")
-ZONE_PATH = re.compile(rf"^/client/v4/zones/{re.escape(ZONE_ID)}$")
+ZONE_SETTINGS_PATH = re.compile(r"^/client/v4/zones/([^/]+)/settings$")
+RECORD_LIST_PATH = re.compile(r"^/client/v4/zones/([^/]+)/dns_records/?$")
+RECORD_ITEM_PATH = re.compile(r"^/client/v4/zones/([^/]+)/dns_records/([^/]+)$")
+ZONE_PATH = re.compile(r"^/client/v4/zones/([^/]+)$")
 
-records = {}
+# zone id -> record id -> record
+records = {zone_id: {} for zone_id in ZONES}
 lock = Lock()
 
 
@@ -55,6 +62,10 @@ def not_found():
     return error(404, 81044, "Record does not exist.")
 
 
+def no_zone():
+    return error(404, 7003, "Could not route to the requested path")
+
+
 def name_conflict():
     return error(400, 81053, "An A, AAAA, or CNAME record with that host already exists.")
 
@@ -76,10 +87,16 @@ def record_from(body, record_id):
     }
 
 
-def name_taken(name, except_id=None):
-    return any(
-        r["name"] == name and r["id"] != except_id for r in records.values()
-    )
+def name_taken(zone, name, except_id=None):
+    return any(r["name"] == name and r["id"] != except_id for r in zone.values())
+
+
+def zone_of(pattern, path):
+    """The match and the records of the served zone `path` names, if any."""
+    match = pattern.match(path)
+    if not match:
+        return None, None
+    return match, records.get(match.group(1))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -105,7 +122,12 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if method == "GET" and url.path == "/_stub/records":
             with lock:
-                return self.send(200, sorted(records.values(), key=lambda r: r["name"]))
+                held = [
+                    dict(r, zone_id=zone_id)
+                    for zone_id, zone in records.items()
+                    for r in zone.values()
+                ]
+                return self.send(200, sorted(held, key=lambda r: (r["zone_id"], r["name"])))
         if not self.authorized():
             return self.send(*error(403, 10000, "Authentication error"))
         with lock:
@@ -115,13 +137,21 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == TOKEN_VERIFY_PATH and method == "GET":
             return ok({"id": "dev-token", "status": "active"})
 
-        if ZONE_PATH.match(url.path) and method == "GET":
-            return ok({"id": ZONE_ID, "name": ZONE_NAME})
+        match = ZONE_PATH.match(url.path)
+        if match and method == "GET":
+            zone_id = match.group(1)
+            if zone_id not in ZONES:
+                return no_zone()
+            return ok({"id": zone_id, "name": ZONES[zone_id]})
 
-        if ZONE_SETTINGS_PATH.match(url.path) and method == "GET":
-            return ok([])
+        match, zone = zone_of(ZONE_SETTINGS_PATH, url.path)
+        if match and method == "GET":
+            return ok([]) if zone is not None else no_zone()
 
-        if RECORD_LIST_PATH.match(url.path):
+        match, zone = zone_of(RECORD_LIST_PATH, url.path)
+        if match:
+            if zone is None:
+                return no_zone()
             if method == "GET":
                 query = parse_qs(url.query)
                 wanted_type = query.get("type", [None])[0]
@@ -129,7 +159,7 @@ class Handler(BaseHTTPRequestHandler):
                 wanted_comment = query.get("comment.exact", [None])[0]
                 found = [
                     r
-                    for r in records.values()
+                    for r in zone.values()
                     if (wanted_type is None or r["type"] == wanted_type)
                     and (wanted_name is None or r["name"] == normalise(wanted_name))
                     # Cloudflare's comment filters ignore case.
@@ -149,30 +179,33 @@ class Handler(BaseHTTPRequestHandler):
                 return status, payload
             if method == "POST":
                 record = record_from(self.body(), uuid.uuid4().hex)
-                if name_taken(record["name"]):
-                    log(f"create rejected, {record['name']} already exists")
+                zone_id = match.group(1)
+                if name_taken(zone, record["name"]):
+                    log(f"create rejected, {record['name']} already exists in {zone_id}")
                     return name_conflict()
-                records[record["id"]] = record
-                log(f"created {record['id']} {record['name']} -> {record['content']} comment={record['comment']!r}")
+                zone[record["id"]] = record
+                log(f"created {record['id']} in {zone_id} {record['name']} -> {record['content']} comment={record['comment']!r}")
                 return ok(record)
 
-        match = RECORD_ITEM_PATH.match(url.path)
+        match, zone = zone_of(RECORD_ITEM_PATH, url.path)
         if match:
-            record_id = match.group(1)
-            if record_id not in records:
+            if zone is None:
+                return no_zone()
+            zone_id, record_id = match.group(1), match.group(2)
+            if record_id not in zone:
                 return not_found()
             if method == "GET":
-                return ok(records[record_id])
+                return ok(zone[record_id])
             if method == "PUT":
                 record = record_from(self.body(), record_id)
-                if name_taken(record["name"], except_id=record_id):
+                if name_taken(zone, record["name"], except_id=record_id):
                     return name_conflict()
-                records[record_id] = record
-                log(f"updated {record_id} {record['name']} -> {record['content']} comment={record['comment']!r}")
+                zone[record_id] = record
+                log(f"updated {record_id} in {zone_id} {record['name']} -> {record['content']} comment={record['comment']!r}")
                 return ok(record)
             if method == "DELETE":
-                removed = records.pop(record_id)
-                log(f"deleted {record_id} {removed['name']}")
+                removed = zone.pop(record_id)
+                log(f"deleted {record_id} from {zone_id} {removed['name']}")
                 return ok({"id": record_id})
 
         return error(404, 7003, "Could not route to the requested path")
@@ -191,5 +224,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    log(f"serving zone {ZONE_ID} ({ZONE_NAME}) on :{PORT}")
+    for zone_id, name in ZONES.items():
+        log(f"serving zone {zone_id} ({name}) on :{PORT}")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

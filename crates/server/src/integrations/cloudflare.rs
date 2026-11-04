@@ -2,6 +2,7 @@ use docktornet_core::labels::CloudflareDns;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,15 +51,17 @@ fn comment_or_empty<S: serde::Serializer>(
 #[derive(Clone)]
 pub struct CloudflareClient {
     api_token: String,
-    zone_id: String,
+    /// Every managed zone ID, the default zone first.
+    zone_ids: Vec<String>,
     base_url: String,
     http: Client,
     /// Instant until which further calls are suppressed after a 429.  Shared
     /// across clones so every reconcile honours the same back-off window.
     rate_limited_until: Arc<Mutex<Option<Instant>>>,
-    /// The configured zone, once a fetch has succeeded. It never changes for a
-    /// zone id, so every later call, on every clone, reads it from here.
-    zone: Arc<Mutex<Option<Zone>>>,
+    /// Each managed zone, by ID, once a fetch of it has succeeded. A zone
+    /// never changes for its ID, so every later call, on every clone, reads it
+    /// from here.
+    zones: Arc<Mutex<HashMap<String, Zone>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +72,80 @@ pub enum CloudflareError {
     Api,
     #[error("cloudflare rate limited")]
     RateLimited { retry_after: Option<Duration> },
+}
+
+impl CloudflareError {
+    /// Whether asking again later cannot help: Cloudflare answered, and the
+    /// answer was a refusal other than a rate limit.
+    fn is_definitive(&self) -> bool {
+        match self {
+            Self::Api => true,
+            Self::Http(err) => err
+                .status()
+                .is_some_and(|status| status.is_client_error() && status.as_u16() != 429),
+            Self::RateLimited { .. } => false,
+        }
+    }
+}
+
+/// Why the managed zones could not be resolved.
+#[derive(Debug, thiserror::Error)]
+pub enum ZoneError {
+    #[error("cannot read Cloudflare zone '{zone_id}': {source}")]
+    Unreadable {
+        zone_id: String,
+        source: CloudflareError,
+    },
+    #[error("Cloudflare zones '{first}' and '{second}' are both named '{name}'")]
+    SameName {
+        first: String,
+        second: String,
+        name: String,
+    },
+}
+
+impl ZoneError {
+    /// Whether the configuration itself is wrong, so the server cannot start,
+    /// rather than Cloudflare being out of reach for now.
+    pub fn is_definitive(&self) -> bool {
+        match self {
+            Self::Unreadable { source, .. } => source.is_definitive(),
+            Self::SameName { .. } => true,
+        }
+    }
+}
+
+/// The managed zones with their names, the default zone first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedZones {
+    zones: Vec<Zone>,
+}
+
+impl ManagedZones {
+    pub fn default_zone(&self) -> &Zone {
+        &self.zones[0]
+    }
+
+    pub fn all(&self) -> &[Zone] {
+        &self.zones
+    }
+
+    /// The managed zone named `name`, ignoring case and a trailing dot.
+    pub fn by_name(&self, name: &str) -> Option<&Zone> {
+        self.zones.iter().find(|zone| zone.is_named(name))
+    }
+
+    /// The zone a `cf.dns` label set asks for: the one its zone label names,
+    /// or the default zone without one. A name that is no managed zone is a
+    /// label error, returned as its reason.
+    pub fn for_labels(&self, dns: &CloudflareDns) -> Result<&Zone, String> {
+        match &dns.zone {
+            None => Ok(self.default_zone()),
+            Some(name) => self
+                .by_name(name)
+                .ok_or_else(|| format!("cf.dns: zone '{name}' is not a managed zone")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -102,6 +179,15 @@ pub struct DnsRecord {
     pub proxied: bool,
     #[serde(default)]
     pub comment: Option<String>,
+}
+
+impl Zone {
+    /// Whether the zone is called `name`, ignoring case and a trailing dot.
+    fn is_named(&self, name: &str) -> bool {
+        self.name
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(name.trim_end_matches('.'))
+    }
 }
 
 impl DnsRecord {
@@ -163,12 +249,23 @@ impl CloudflareClient {
 
         Self {
             api_token: config.api_token.expose().to_owned(),
-            zone_id: config.zone_id,
+            zone_ids: config.zone_ids().map(str::to_string).collect(),
             base_url,
             http,
             rate_limited_until: Arc::new(Mutex::new(None)),
-            zone: Arc::new(Mutex::new(None)),
+            zones: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Every managed zone ID, the default zone first.
+    pub fn zone_ids(&self) -> &[String] {
+        &self.zone_ids
+    }
+
+    /// Whether `zone_id` is a managed zone. Docktornet never writes to a zone
+    /// that is not.
+    pub fn manages(&self, zone_id: &str) -> bool {
+        self.zone_ids.iter().any(|id| id == zone_id)
     }
 
     /// Reject a call locally if we are still inside a 429 back-off window, so a
@@ -213,40 +310,72 @@ impl CloudflareClient {
         Ok(resp)
     }
 
-    /// The configured zone. Only the first successful call reaches Cloudflare;
-    /// a failed fetch is not cached, so the next call tries again.
-    pub async fn zone(&self) -> Result<Zone, CloudflareError> {
+    /// Every managed zone with its name, the default zone first. Each zone
+    /// reaches Cloudflare only until a fetch of it succeeds; a failed fetch is
+    /// not cached, so the next call tries again. Two zones with one name are
+    /// refused, since a zone label could not tell them apart.
+    pub async fn zones(&self) -> Result<ManagedZones, ZoneError> {
+        let mut zones: Vec<Zone> = Vec::with_capacity(self.zone_ids.len());
+        for zone_id in &self.zone_ids {
+            let zone = self
+                .zone(zone_id)
+                .await
+                .map_err(|source| ZoneError::Unreadable {
+                    zone_id: zone_id.clone(),
+                    source,
+                })?;
+            if let Some(first) = zones.iter().find(|seen| seen.is_named(&zone.name)) {
+                return Err(ZoneError::SameName {
+                    first: first.id.clone(),
+                    second: zone_id.clone(),
+                    name: first.name.trim_end_matches('.').to_string(),
+                });
+            }
+            zones.push(zone);
+        }
+        Ok(ManagedZones { zones })
+    }
+
+    /// The zone `zone_id`, from the cache once a fetch has succeeded.
+    pub async fn zone(&self, zone_id: &str) -> Result<Zone, CloudflareError> {
         if let Some(zone) = self
-            .zone
+            .zones
             .lock()
             .expect("cloudflare zone mutex poisoned")
-            .clone()
+            .get(zone_id)
+            .cloned()
         {
             return Ok(zone);
         }
         self.check_rate_limit()?;
         let resp = self
             .http
-            .get(self.endpoint(&format!("zones/{}", self.zone_id)))
+            .get(self.endpoint(&format!("zones/{zone_id}")))
             .bearer_auth(&self.api_token)
             .send()
             .await?;
         let resp = self.guard_rate_limit(resp)?.error_for_status()?;
 
         let response = resp.json::<ZoneResponse>().await?;
-        let zone = response.result_if_success()?;
-        *self.zone.lock().expect("cloudflare zone mutex poisoned") = Some(zone.clone());
+        let mut zone = response.result_if_success()?;
+        // The cache and every caller key a zone by the ID they asked for.
+        zone.id = zone_id.to_string();
+        self.zones
+            .lock()
+            .expect("cloudflare zone mutex poisoned")
+            .insert(zone_id.to_string(), zone.clone());
         Ok(zone)
     }
 
     pub async fn find_record_by_name(
         &self,
+        zone_id: &str,
         name: &str,
     ) -> Result<Option<DnsRecord>, CloudflareError> {
         self.check_rate_limit()?;
         let resp = self
             .http
-            .get(self.endpoint(&format!("zones/{}/dns_records", self.zone_id)))
+            .get(self.endpoint(&format!("zones/{zone_id}/dns_records")))
             .query(&[("type", "CNAME"), ("name", name)])
             .bearer_auth(&self.api_token)
             .send()
@@ -265,12 +394,13 @@ impl CloudflareClient {
     /// `comment.exact` filter ignores case, so the match is checked again here.
     pub async fn find_record_by_marker(
         &self,
+        zone_id: &str,
         comment: &str,
     ) -> Result<Option<DnsRecord>, CloudflareError> {
         self.check_rate_limit()?;
         let resp = self
             .http
-            .get(self.endpoint(&format!("zones/{}/dns_records", self.zone_id)))
+            .get(self.endpoint(&format!("zones/{zone_id}/dns_records")))
             .query(&[("comment.exact", comment)])
             .bearer_auth(&self.api_token)
             .send()
@@ -290,14 +420,14 @@ impl CloudflareClient {
 
     /// Every DNS record in the zone, of any type, following Cloudflare's
     /// pagination. A response without `result_info` is read as the only page.
-    pub async fn list_records(&self) -> Result<Vec<DnsRecord>, CloudflareError> {
+    pub async fn list_records(&self, zone_id: &str) -> Result<Vec<DnsRecord>, CloudflareError> {
         let mut records = Vec::new();
         let mut page = 1u32;
         loop {
             self.check_rate_limit()?;
             let resp = self
                 .http
-                .get(self.endpoint(&format!("zones/{}/dns_records", self.zone_id)))
+                .get(self.endpoint(&format!("zones/{zone_id}/dns_records")))
                 .query(&[
                     ("page", page.to_string()),
                     ("per_page", LIST_PAGE_SIZE.to_string()),
@@ -322,12 +452,13 @@ impl CloudflareClient {
 
     pub async fn create_record(
         &self,
+        zone_id: &str,
         payload: &DnsRecordPayload,
     ) -> Result<DnsRecord, CloudflareError> {
         self.check_rate_limit()?;
         let resp = self
             .http
-            .post(self.endpoint(&format!("zones/{}/dns_records", self.zone_id)))
+            .post(self.endpoint(&format!("zones/{zone_id}/dns_records")))
             .bearer_auth(&self.api_token)
             .json(payload)
             .send()
@@ -340,13 +471,14 @@ impl CloudflareClient {
 
     pub async fn update_record(
         &self,
+        zone_id: &str,
         id: &str,
         payload: &DnsRecordPayload,
     ) -> Result<DnsRecord, CloudflareError> {
         self.check_rate_limit()?;
         let resp = self
             .http
-            .put(self.endpoint(&format!("zones/{}/dns_records/{id}", self.zone_id)))
+            .put(self.endpoint(&format!("zones/{zone_id}/dns_records/{id}")))
             .bearer_auth(&self.api_token)
             .json(payload)
             .send()
@@ -357,11 +489,15 @@ impl CloudflareClient {
         response.result_if_success()
     }
 
-    pub async fn get_record(&self, id: &str) -> Result<Option<DnsRecord>, CloudflareError> {
+    pub async fn get_record(
+        &self,
+        zone_id: &str,
+        id: &str,
+    ) -> Result<Option<DnsRecord>, CloudflareError> {
         self.check_rate_limit()?;
         let resp = self
             .http
-            .get(self.endpoint(&format!("zones/{}/dns_records/{id}", self.zone_id)))
+            .get(self.endpoint(&format!("zones/{zone_id}/dns_records/{id}")))
             .bearer_auth(&self.api_token)
             .send()
             .await?;
@@ -374,11 +510,11 @@ impl CloudflareClient {
         Ok(Some(response.result_if_success()?))
     }
 
-    pub async fn delete_record(&self, id: &str) -> Result<(), CloudflareError> {
+    pub async fn delete_record(&self, zone_id: &str, id: &str) -> Result<(), CloudflareError> {
         self.check_rate_limit()?;
         let resp = self
             .http
-            .delete(self.endpoint(&format!("zones/{}/dns_records/{id}", self.zone_id)))
+            .delete(self.endpoint(&format!("zones/{zone_id}/dns_records/{id}")))
             .bearer_auth(&self.api_token)
             .send()
             .await?;
@@ -481,6 +617,7 @@ mod tests {
             name: "app".to_string(),
             target: "home.example.com".to_string(),
             proxied: true,
+            zone: None,
         };
 
         let payload = dns_payload(&dns, "example.com", "m1/app");
@@ -511,11 +648,12 @@ mod tests {
             CloudflareConfig {
                 api_token: "t".into(),
                 zone_id: "z".to_string(),
+                extra_zone_ids: Vec::new(),
             },
             server.url(),
         );
 
-        client.zone().await.unwrap_err();
+        client.zone("z").await.unwrap_err();
         failing.assert_async().await;
         failing.remove_async().await;
 
@@ -530,8 +668,8 @@ mod tests {
             id: "z".to_string(),
             name: "example.com".to_string(),
         };
-        assert_eq!(client.zone().await.unwrap(), expected);
-        assert_eq!(client.clone().zone().await.unwrap(), expected);
+        assert_eq!(client.zone("z").await.unwrap(), expected);
+        assert_eq!(client.clone().zone("z").await.unwrap(), expected);
         working.assert_async().await;
     }
 
@@ -565,11 +703,15 @@ mod tests {
             CloudflareConfig {
                 api_token: "token-abc".into(),
                 zone_id: "zone-123".to_string(),
+                extra_zone_ids: Vec::new(),
             },
             format!("{}/client/v4", server.url()),
         );
 
-        let record = client.find_record_by_name("app.example.com").await.unwrap();
+        let record = client
+            .find_record_by_name("zone-123", "app.example.com")
+            .await
+            .unwrap();
 
         assert_eq!(
             record,
@@ -625,11 +767,12 @@ mod tests {
             CloudflareConfig {
                 api_token: "token-abc".into(),
                 zone_id: "zone-123".to_string(),
+                extra_zone_ids: Vec::new(),
             },
             format!("{}/client/v4", server.url()),
         );
 
-        let records = client.list_records().await.unwrap();
+        let records = client.list_records("zone-123").await.unwrap();
         first.assert_async().await;
         second.assert_async().await;
         let ids: Vec<_> = records.iter().map(|r| r.id.as_str()).collect();
@@ -655,11 +798,12 @@ mod tests {
             CloudflareConfig {
                 api_token: "token-abc".into(),
                 zone_id: "zone-123".to_string(),
+                extra_zone_ids: Vec::new(),
             },
             format!("{}/client/v4", server.url()),
         );
 
-        assert_eq!(client.list_records().await.unwrap().len(), 1);
+        assert_eq!(client.list_records("zone-123").await.unwrap().len(), 1);
         m.assert_async().await;
     }
 
@@ -686,11 +830,15 @@ mod tests {
             CloudflareConfig {
                 api_token: "token-abc".into(),
                 zone_id: "zone-123".to_string(),
+                extra_zone_ids: Vec::new(),
             },
             format!("{}/client/v4", server.url()),
         );
 
-        let err = client.delete_record("rec-42").await.unwrap_err();
+        let err = client
+            .delete_record("zone-123", "rec-42")
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, CloudflareError::Api));
     }
@@ -717,13 +865,14 @@ mod tests {
             CloudflareConfig {
                 api_token: "t".into(),
                 zone_id: "zone-id".to_string(),
+                extra_zone_ids: Vec::new(),
             },
             format!("http://{addr}/client/v4"),
             Duration::from_millis(150),
         );
 
         let start = Instant::now();
-        let err = client.zone().await.unwrap_err();
+        let err = client.zone("zone-id").await.unwrap_err();
         let elapsed = start.elapsed();
 
         match err {
@@ -764,11 +913,12 @@ mod tests {
             CloudflareConfig {
                 api_token: "t".into(),
                 zone_id: "zone-id".to_string(),
+                extra_zone_ids: Vec::new(),
             },
             format!("{}/client/v4", server.url()),
         );
 
-        client.delete_record("gone").await.unwrap();
+        client.delete_record("zone-id", "gone").await.unwrap();
         m.assert_async().await;
     }
 
@@ -795,18 +945,19 @@ mod tests {
             CloudflareConfig {
                 api_token: "t".into(),
                 zone_id: "zone-id".to_string(),
+                extra_zone_ids: Vec::new(),
             },
             format!("{}/client/v4", server.url()),
         );
 
-        let first = client.zone().await.unwrap_err();
+        let first = client.zone("zone-id").await.unwrap_err();
         assert!(
             matches!(first, CloudflareError::RateLimited { .. }),
             "a 429 must surface as RateLimited, got: {first:?}"
         );
 
         // Within the Retry-After window the next call must NOT hit the network.
-        let second = client.zone().await.unwrap_err();
+        let second = client.zone("zone-id").await.unwrap_err();
         assert!(
             matches!(second, CloudflareError::RateLimited { .. }),
             "a call inside the backoff window must short-circuit as RateLimited, got: {second:?}"
@@ -828,10 +979,11 @@ mod tests {
             CloudflareConfig {
                 api_token: "t".into(),
                 zone_id: "zone-id".to_string(),
+                extra_zone_ids: Vec::new(),
             },
             format!("{}/client/v4", server.url()),
         );
-        let got = client.get_record("recX").await.unwrap();
+        let got = client.get_record("zone-id", "recX").await.unwrap();
         m.assert_async().await;
         assert!(got.is_none());
     }
@@ -867,11 +1019,12 @@ mod tests {
             CloudflareConfig {
                 api_token: "t".into(),
                 zone_id: "zone-id".to_string(),
+                extra_zone_ids: Vec::new(),
             },
             format!("{}/client/v4", server.url()),
         );
         let found = client
-            .find_record_by_marker("docktornet:m1/app")
+            .find_record_by_marker("zone-id", "docktornet:m1/app")
             .await
             .unwrap()
             .unwrap();
@@ -885,5 +1038,126 @@ mod tests {
         let fits = "m".repeat(89);
         assert_eq!(marker_comment(&fits).map(|c| c.chars().count()), Some(100));
         assert_eq!(marker_comment(&"m".repeat(90)), None);
+    }
+
+    fn two_zone_client(server: &mockito::ServerGuard) -> CloudflareClient {
+        CloudflareClient::with_base_url(
+            CloudflareConfig {
+                api_token: "t".into(),
+                zone_id: "z".to_string(),
+                extra_zone_ids: vec!["z2".to_string()],
+            },
+            server.url(),
+        )
+    }
+
+    async fn zone_mock(server: &mut mockito::ServerGuard, id: &str, name: &str) -> mockito::Mock {
+        server
+            .mock("GET", format!("/zones/{id}").as_str())
+            .with_status(200)
+            .with_body(
+                serde_json::json!({"success": true, "result": {"id": id, "name": name}})
+                    .to_string(),
+            )
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn zones_resolve_every_managed_zone_default_first() {
+        let mut server = Server::new_async().await;
+        zone_mock(&mut server, "z", "example.com").await;
+        zone_mock(&mut server, "z2", "example.org").await;
+        let client = two_zone_client(&server);
+
+        let zones = client.zones().await.unwrap();
+
+        assert_eq!(zones.default_zone().name, "example.com");
+        let names: Vec<_> = zones.all().iter().map(|z| z.name.as_str()).collect();
+        assert_eq!(names, ["example.com", "example.org"]);
+        assert!(client.manages("z2"));
+        assert!(!client.manages("z3"));
+    }
+
+    #[tokio::test]
+    async fn a_zone_the_token_cannot_read_is_a_definitive_error_naming_it() {
+        let mut server = Server::new_async().await;
+        zone_mock(&mut server, "z", "example.com").await;
+        server
+            .mock("GET", "/zones/z2")
+            .with_status(403)
+            .with_body(r#"{"success":false,"errors":[{"code":9109,"message":"Unauthorized"}]}"#)
+            .create_async()
+            .await;
+
+        let err = two_zone_client(&server).zones().await.unwrap_err();
+
+        assert!(err.is_definitive(), "{err}");
+        assert!(err.to_string().contains("'z2'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_zone_out_of_reach_for_now_is_not_definitive() {
+        let mut server = Server::new_async().await;
+        server
+            .mock("GET", "/zones/z")
+            .with_status(503)
+            .create_async()
+            .await;
+
+        let err = two_zone_client(&server).zones().await.unwrap_err();
+
+        assert!(!err.is_definitive(), "{err}");
+        assert!(err.to_string().contains("'z'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn two_zones_with_one_name_are_refused_naming_both() {
+        let mut server = Server::new_async().await;
+        zone_mock(&mut server, "z", "example.com").await;
+        zone_mock(&mut server, "z2", "Example.com.").await;
+
+        let err = two_zone_client(&server).zones().await.unwrap_err();
+
+        assert!(err.is_definitive(), "{err}");
+        let message = err.to_string();
+        assert!(
+            message.contains("'z'") && message.contains("'z2'") && message.contains("example.com"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_zone_label_matches_ignoring_case_and_a_trailing_dot() {
+        let zones = ManagedZones {
+            zones: vec![
+                Zone {
+                    id: "z".into(),
+                    name: "example.com".into(),
+                },
+                Zone {
+                    id: "z2".into(),
+                    name: "example.org".into(),
+                },
+            ],
+        };
+        let dns = |zone: Option<&str>| CloudflareDns {
+            name: "app".into(),
+            target: "t".into(),
+            proxied: false,
+            zone: zone.map(str::to_string),
+        };
+        assert_eq!(zones.for_labels(&dns(None)).unwrap().id, "z");
+        for label in ["example.org", "EXAMPLE.org", "example.org."] {
+            assert_eq!(
+                zones.for_labels(&dns(Some(label))).unwrap().id,
+                "z2",
+                "{label}"
+            );
+        }
+        assert_eq!(
+            zones.for_labels(&dns(Some("example.net"))).unwrap_err(),
+            "cf.dns: zone 'example.net' is not a managed zone"
+        );
     }
 }

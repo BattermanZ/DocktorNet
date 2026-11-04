@@ -179,7 +179,7 @@ mod tests {
             upgraded(npm_last_seen),
             "npm pending removal at {npm_last_seen}"
         );
-        let (_, _, cf_last_seen) = crate::storage::list_pending_cf_removals(&pool)
+        let (_, _, _, cf_last_seen) = crate::storage::list_pending_cf_removals(&pool)
             .await
             .unwrap()
             .remove(0);

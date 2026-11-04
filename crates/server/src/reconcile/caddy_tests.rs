@@ -61,6 +61,7 @@ impl Fixture {
             crate::config::CloudflareConfig {
                 api_token: "t".into(),
                 zone_id: "z".into(),
+                extra_zone_ids: Vec::new(),
             },
             cf_url,
         );
@@ -836,7 +837,7 @@ async fn npm_and_cf_in_sync(f: &Fixture, applies: usize) -> (ServerGuard, Mock, 
     storage::set_npm_host(&f.pool, "m1/app", 0, 50)
         .await
         .unwrap();
-    storage::set_cf_dns_record(&f.pool, "m1/app", "rec-1")
+    storage::set_cf_dns_record(&f.pool, "m1/app", "rec-1", "z")
         .await
         .unwrap();
 
