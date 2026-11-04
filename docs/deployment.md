@@ -268,6 +268,14 @@ file holding the server's NPM and Cloudflare keys, such as `deploy/server.env`:
 ./scripts/backup_external_state.sh deploy/server.env
 ```
 
+The script reads the env file as Docker Compose's `env_file` does, and never
+runs it as shell code. An unquoted value runs to the end of the line, spaces
+included, less a ` #` comment, and `$NAME` and `${NAME:-default}` expand from
+the environment or an earlier line, as in Compose. A single-quoted value is
+taken as written. A `~` is not expanded, so the script refuses a
+`DOCKTORNET_BACKUP_DIR` or `DOCKTORNET_BACKUP_GATUS_DIR` that starts with
+one: write the full path.
+
 Each run writes `docktornet-backups/<stamp>/`, where the stamp is the UTC start
 time as `YYYYMMDDTHHMMSSZ`:
 

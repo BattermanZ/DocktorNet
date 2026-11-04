@@ -6,6 +6,7 @@
 
 - The first start fills the zone of every stored Cloudflare record and pending removal with `DOCKTORNET_CF_ZONE_ID`, and touches no record in Cloudflare. The server now reads the zone's name at startup and refuses to start when the token cannot read it. [#27]
 - A script that reads a backup's Cloudflare files reads them from `cloudflare/zones/<zone ID>/` now, one directory per managed zone. [#28]
+- `scripts/backup_external_state.sh` no longer expands `~` in its env file, as Docker Compose never did: write `DOCKTORNET_BACKUP_DIR` and `DOCKTORNET_BACKUP_GATUS_DIR` as full paths. The script refuses either one starting with `~`. [#30]
 
 ### Added
 
@@ -15,8 +16,13 @@
 
 - `scripts/backup_external_state.sh` backs up every managed Cloudflare zone, not only the default zone. Each zone's details, settings and DNS records go to `cloudflare/zones/<zone ID>/`; `cloudflare/zone.json`, `cloudflare/zone-settings.json` and `cloudflare/dns-records.json` are gone. [#28]
 
+### Fixed
+
+- `scripts/backup_external_state.sh` reads its env file as Docker Compose does instead of running it as shell code, so an unquoted value holding a space, such as a password, no longer stops every backup. [#30]
+
 [#27]: https://github.com/BattermanZ/DocktorNet/issues/27
 [#28]: https://github.com/BattermanZ/DocktorNet/issues/28
+[#30]: https://github.com/BattermanZ/DocktorNet/issues/30
 
 ## v1.2.0 - 2026-10-22
 
