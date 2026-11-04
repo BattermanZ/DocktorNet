@@ -8,11 +8,11 @@ Caddy runs beside NPM as a second reverse proxy, chosen per service.
 
 ## Status
 
-**v1.2.0 is the current stable release.** It adds Caddy as a second reverse
-proxy, ownership markers on every managed resource, and the `audit`, `backup`
-and `healthcheck` subcommands. See the [v1.2.0 release notes](https://github.com/BattermanZ/DocktorNet/releases/tag/v1.2.0)
+**v1.3.0 is the current stable release.** One server can now manage DNS
+records in several Cloudflare zones, and the backup script saves every managed
+zone. See the [v1.3.0 release notes](https://github.com/BattermanZ/DocktorNet/releases/tag/v1.3.0)
 and the [changelog](CHANGELOG.md), whose "After upgrading" section lists the
-steps an upgrade from 1.1.0 needs.
+steps an upgrade from 1.2.0 needs.
 
 ## Why Docktornet Is Technically Interesting
 

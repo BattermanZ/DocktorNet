@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.3.0 - 2026-11-04
+
 ### After upgrading
 
 - Take a copy of `docktornet.db` before the first start. Migrations 0011 and 0012 run then, and a 1.2.0 server refuses the database they leave, so going back means putting the copy back. [#27] [#29]
@@ -20,6 +22,7 @@
 ### Fixed
 
 - `scripts/backup_external_state.sh` reads its env file as Docker Compose does instead of running it as shell code, so an unquoted value holding a space, such as a password, no longer stops every backup. [#30]
+- The async runtime the server and the agent run on is past a published memory-safety flaw (RUSTSEC-2026-0386).
 
 [#27]: https://github.com/BattermanZ/DocktorNet/issues/27
 [#28]: https://github.com/BattermanZ/DocktorNet/issues/28
