@@ -274,7 +274,10 @@ time as `YYYYMMDDTHHMMSSZ`:
 | Path | What it holds |
 | --- | --- |
 | `npm/*.json` | NPM proxy hosts, certificates, redirection hosts, dead hosts, streams, access lists and settings |
-| `cloudflare/*.json` | The token check, the zone, its settings (skipped with a warning when the token gets a 403) and every DNS record |
+| `cloudflare/token-verify.json` | The token check |
+| `cloudflare/zones/<zone ID>/zone.json` | One managed zone, its name included: the default zone and each zone in `DOCKTORNET_CF_EXTRA_ZONE_IDS` get a directory |
+| `cloudflare/zones/<zone ID>/zone-settings.json` | That zone's settings, skipped with a warning when the token gets a 403 |
+| `cloudflare/zones/<zone ID>/dns-records.json` | Every DNS record in that zone |
 | `docktornet.db` | A consistent copy of the server's database, with the ownership mappings and pending removals |
 | `gatus-config.tar.gz` | The whole Gatus config directory, base config included |
 
@@ -289,8 +292,10 @@ signal mid-copy cannot clean up, and leaves a `.docktornet-backup-*.db` file
 next to the database. Delete it; the server never reads it.
 
 The script works in `<stamp>.partial` and renames it to `<stamp>` only after
-every part has succeeded. On a failure it exits non-zero, prints
-`backup FAILED` and leaves the `.partial` directory for inspection. The server
+every part has succeeded, every managed zone included. On a failure it exits
+non-zero, prints `backup FAILED` and leaves the `.partial` directory for
+inspection. Before it writes anything, it exits 2 when a zone ID holds anything
+but letters, digits, `-` and `_`, or when one is listed twice. The server
 can replace a Gatus file while `tar` reads the directory. The script accepts
 `tar`'s exit 1 for that case, since every file is written under a temporary
 name and renamed into place, so the archive holds each file whole.

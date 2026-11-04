@@ -32,6 +32,41 @@ do
   need "$name"
 done
 
+# The managed zones: the default zone, then each one in
+# DOCKTORNET_CF_EXTRA_ZONE_IDS (comma-separated, blanks ignored), read the way
+# the server reads them. A zone ID names a directory, so it may hold only
+# letters, digits, '-' and '_'.
+zone_ids=()
+add_zone_id() {
+  local id="$1"
+  local seen
+  if [[ ! "$id" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "Cloudflare zone ID '$id' may hold only letters, digits, '-' and '_'" >&2
+    exit 2
+  fi
+  for seen in "${zone_ids[@]}"; do
+    if [[ "$seen" == "$id" ]]; then
+      echo "Cloudflare zone ID '$id' is configured twice in DOCKTORNET_CF_ZONE_ID and DOCKTORNET_CF_EXTRA_ZONE_IDS" >&2
+      exit 2
+    fi
+  done
+  zone_ids+=("$id")
+}
+trim() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+add_zone_id "$(trim "$DOCKTORNET_CF_ZONE_ID")"
+IFS=',' read -r -a extra_zone_ids <<<"${DOCKTORNET_CF_EXTRA_ZONE_IDS:-}"
+for id in "${extra_zone_ids[@]}"; do
+  id="$(trim "$id")"
+  if [[ -n "$id" ]]; then
+    add_zone_id "$id"
+  fi
+done
+
 # Optional settings, from the env file or the environment.
 backup_root="${DOCKTORNET_BACKUP_DIR:-$ROOT/docktornet-backups}"
 server_container="${DOCKTORNET_BACKUP_SERVER_CONTAINER:-docktornet-server}"
@@ -110,57 +145,65 @@ npm_get "/api/settings" "settings.json"
 
 cf_get() {
   local path="$1"
-  local file="$2"
+  local dest="$2"
   curl -fsS "$cf_api$path" \
     -H "Authorization: Bearer $DOCKTORNET_CF_API_TOKEN" |
-    jq "." > "$out/cloudflare/$file"
+    jq "." > "$dest"
 }
 
-cf_get "/user/tokens/verify" "token-verify.json"
-cf_get "/zones/$DOCKTORNET_CF_ZONE_ID" "zone.json"
+cf_get "/user/tokens/verify" "$out/cloudflare/token-verify.json"
 
-zone_settings_tmp="$out/cloudflare/zone-settings.json.tmp"
-zone_settings_code="$(
-  curl -sS -w '%{http_code}' \
-    -o "$zone_settings_tmp" \
-    "$cf_api/zones/$DOCKTORNET_CF_ZONE_ID/settings" \
-    -H "Authorization: Bearer $DOCKTORNET_CF_API_TOKEN"
-)"
-zone_settings_status=$?
-if [[ "$zone_settings_status" -ne 0 ]]; then
-  rm -f "$zone_settings_tmp"
-  exit "$zone_settings_status"
-fi
+# Each zone goes to cloudflare/zones/<zone ID>/: the zone itself (its name
+# included), its settings and every DNS record in it.
+backup_zone() {
+  local zone_id="$1"
+  local dir="$out/cloudflare/zones/$zone_id"
+  local settings_tmp="$dir/zone-settings.json.tmp"
+  local settings_code page all body total_pages
+  mkdir -p "$dir"
 
-if [[ "$zone_settings_code" == 2* ]]; then
-  jq "." "$zone_settings_tmp" > "$out/cloudflare/zone-settings.json"
-  rm -f "$zone_settings_tmp"
-elif [[ "$zone_settings_code" == "403" ]]; then
-  rm -f "$zone_settings_tmp"
-  echo "warning: Cloudflare zone settings backup skipped because the endpoint returned 403; continuing" >&2
-else
-  rm -f "$zone_settings_tmp"
-  echo "Cloudflare zone settings backup failed with HTTP $zone_settings_code" >&2
-  exit 1
-fi
+  cf_get "/zones/$zone_id" "$dir/zone.json"
 
-page=1
-all="$out/cloudflare/dns-records.jsonl"
-: > "$all"
-while true; do
-  body="$(
-    curl -fsS "$cf_api/zones/$DOCKTORNET_CF_ZONE_ID/dns_records?per_page=100&page=$page" \
+  settings_code="$(
+    curl -sS -w '%{http_code}' \
+      -o "$settings_tmp" \
+      "$cf_api/zones/$zone_id/settings" \
       -H "Authorization: Bearer $DOCKTORNET_CF_API_TOKEN"
   )"
-  jq -c ".result[]" <<<"$body" >> "$all"
-  total_pages="$(jq -r ".result_info.total_pages" <<<"$body")"
-  if [[ "$page" -ge "$total_pages" ]]; then
-    break
+  if [[ "$settings_code" == 2* ]]; then
+    jq "." "$settings_tmp" > "$dir/zone-settings.json"
+    rm -f "$settings_tmp"
+  elif [[ "$settings_code" == "403" ]]; then
+    rm -f "$settings_tmp"
+    echo "warning: Cloudflare zone settings backup for zone $zone_id skipped because the endpoint returned 403; continuing" >&2
+  else
+    rm -f "$settings_tmp"
+    echo "Cloudflare zone settings backup for zone $zone_id failed with HTTP $settings_code" >&2
+    exit 1
   fi
-  page=$((page + 1))
+
+  page=1
+  all="$dir/dns-records.jsonl"
+  : > "$all"
+  while true; do
+    body="$(
+      curl -fsS "$cf_api/zones/$zone_id/dns_records?per_page=100&page=$page" \
+        -H "Authorization: Bearer $DOCKTORNET_CF_API_TOKEN"
+    )"
+    jq -c ".result[]" <<<"$body" >> "$all"
+    total_pages="$(jq -r ".result_info.total_pages" <<<"$body")"
+    if [[ "$page" -ge "$total_pages" ]]; then
+      break
+    fi
+    page=$((page + 1))
+  done
+  jq -s "." "$all" > "$dir/dns-records.json"
+  rm "$all"
+}
+
+for zone_id in "${zone_ids[@]}"; do
+  backup_zone "$zone_id"
 done
-jq -s "." "$all" > "$out/cloudflare/dns-records.json"
-rm "$all"
 
 # The server image has no shell or sqlite3, so the server binary takes the
 # copy itself and writes it to stdout.
@@ -182,7 +225,7 @@ fi
 
 mv "$out" "$final"
 complete=true
-find "$final" -maxdepth 3 -type f -print | sort
+find "$final" -maxdepth 4 -type f -print | sort
 echo "backup complete: $final"
 
 # Retention: keep the newest $keep stamped directories. Only names in the

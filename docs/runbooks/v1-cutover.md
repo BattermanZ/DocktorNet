@@ -22,7 +22,7 @@ run, start it once in dry-run first (`DOCKTORNET_DRY_RUN=true` in
 ```bash
 ./scripts/backup_external_state.sh deploy/server.env
 backup="$(ls -d docktornet-backups/[0-9]*T*Z | tail -n 1)"
-ls "$backup" "$backup/npm" "$backup/cloudflare"
+ls "$backup" "$backup/npm" "$backup"/cloudflare/zones/*
 git tag pre-cutover-$(date +%F)
 ```
 
@@ -36,7 +36,7 @@ the `backup complete:` line names.
 Verify the backup directory contains:
 
 - `npm/proxy-hosts.json`
-- `cloudflare/dns-records.json`
+- `cloudflare/zones/<zone ID>/dns-records.json` for every managed zone
 - `docktornet.db`
 - `gatus-config.tar.gz`
 
@@ -132,13 +132,16 @@ backup=docktornet-backups/<stamp>
 
 3. Restore Cloudflare records:
    ```bash
-   jq -c '.[]' "$backup/cloudflare/dns-records.json" | \
-   while read -r rec; do
-     curl -fsS -X POST \
-       "https://api.cloudflare.com/client/v4/zones/$DOCKTORNET_CF_ZONE_ID/dns_records" \
-       -H "Authorization: Bearer $DOCKTORNET_CF_API_TOKEN" \
-       -H "Content-Type: application/json" \
-       -d "$rec"
+   for zone_dir in "$backup"/cloudflare/zones/*/; do
+     zone_id="$(basename "$zone_dir")"
+     jq -c '.[]' "$zone_dir/dns-records.json" | \
+     while read -r rec; do
+       curl -fsS -X POST \
+         "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records" \
+         -H "Authorization: Bearer $DOCKTORNET_CF_API_TOKEN" \
+         -H "Content-Type: application/json" \
+         -d "$rec"
+     done
    done
    ```
 
