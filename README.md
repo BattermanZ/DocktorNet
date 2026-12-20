@@ -8,11 +8,10 @@ Caddy runs beside NPM as a second reverse proxy, chosen per service.
 
 ## Status
 
-**v1.3.0 is the current stable release.** One server can now manage DNS
-records in several Cloudflare zones, and the backup script saves every managed
-zone. See the [v1.3.0 release notes](https://github.com/BattermanZ/DocktorNet/releases/tag/v1.3.0)
-and the [changelog](CHANGELOG.md), whose "After upgrading" section lists the
-steps an upgrade from 1.2.0 needs.
+**v1.3.1 is the current stable release.** If the agent starts before a
+container engine, it waits for a complete inventory and retries every poll.
+See the [release notes](https://github.com/BattermanZ/DocktorNet/releases/tag/v1.3.1)
+and the [changelog](CHANGELOG.md).
 
 ## Why Docktornet Is Technically Interesting
 

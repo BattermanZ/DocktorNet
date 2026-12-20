@@ -2,4 +2,17 @@
 # RUSTSEC-2023-0071 (rsa, Marvin attack) has no fixed release. rsa reaches
 # Cargo.lock only through sqlx-mysql, which sqlx lists as optional and no
 # Docktornet build compiles: `cargo tree -i rsa` prints nothing.
-ignore = ["RUSTSEC-2023-0071"]
+ignore = [
+    "RUSTSEC-2023-0071",
+    # sqlx-sqlite 0.8.6 requires libsqlite3-sys 0.30.x. The SQLite issue
+    # requires opening a crafted database and sibling WAL. The server opens
+    # only its operator-controlled database, with no upload or import API.
+    # Keep that directory private and restore only trusted backups. Remove
+    # this exception when sqlx supports libsqlite3-sys >=0.39.
+    "RUSTSEC-2026-0459",
+    # Maintenance notices without a patched version. chrono is absent from
+    # cargo tree -i chrono on Linux. We use humantime for operator durations
+    # and formatting server timestamps. Retain its configuration syntax here.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0542",
+]
