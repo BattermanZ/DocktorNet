@@ -459,7 +459,20 @@ sudo install -d -o 65532 -g 65532 ./data
 sudo chown -R 65532:65532 /etc/gatus/config.d
 ```
 
-The agent only needs **read** access to the docker/podman socket. Setting the container's secondary group to the docker gid is enough — no chmod required.
+Give the agent the socket's group so it can connect. Treat that access as
+privileged. A read-only mount still permits API calls through the socket.
+
+From v1.3.1 the agent tries every configured socket on each poll, including
+sockets missing at startup. If any engine fails to list containers, the agent
+logs its path and withholds the entire report until all engines answer.
+
+A single-file mount can keep pointing to an old socket after replacement.
+For rootless Podman, mount just the dedicated socket directory read-only,
+for example `/run/user/1000/podman:/run/user/1000/podman:ro`. Keep the full
+socket path in `DOCKTORNET_SOCKETS`. Ensure the owner creates the directory
+before the agent starts and the agent can traverse it. Avoid sharing the
+whole user runtime directory or `/var/run`. If a mount still points to a
+retired socket or directory, recreate the agent after the new one appears.
 
 ## Gatus configuration
 

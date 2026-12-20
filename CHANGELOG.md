@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.3.1 - 2026-12-20
+
+### Fixed
+
+- An agent that started before a socket appeared could leave that engine's apps out of every report. It now retries every poll and sends a report only when all configured engines answer. [#32]
+
+[#32]: https://github.com/BattermanZ/DocktorNet/issues/32
+
 ## v1.3.0 - 2026-11-04
 
 ### After upgrading

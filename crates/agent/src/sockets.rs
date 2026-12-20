@@ -32,17 +32,16 @@ pub trait ContainerSource: Send + Sync {
 
 /// Production implementation using bollard against a Unix socket.
 pub struct BollardSource {
-    docker: Docker,
+    path: String,
     label: String,
 }
 
 impl BollardSource {
-    pub fn connect(spec: &SocketSpec) -> anyhow::Result<Self> {
-        let docker = Docker::connect_with_socket(&spec.path, 120, bollard::API_DEFAULT_VERSION)?;
-        Ok(Self {
-            docker,
+    pub fn new(spec: &SocketSpec) -> Self {
+        Self {
+            path: spec.path.clone(),
             label: format!("{:?}:{}", spec.runtime, spec.path),
-        })
+        }
     }
 }
 
@@ -53,7 +52,10 @@ impl ContainerSource for BollardSource {
             all: false,
             ..Default::default()
         };
-        let containers = self.docker.list_containers(Some(opts)).await?;
+        // Bollard checks for the socket when constructing the client. Retry
+        // inside each poll so a late engine still gates the whole snapshot.
+        let docker = Docker::connect_with_socket(&self.path, 120, bollard::API_DEFAULT_VERSION)?;
+        let containers = docker.list_containers(Some(opts)).await?;
 
         let mut out = Vec::with_capacity(containers.len());
         for container in containers {
@@ -366,5 +368,37 @@ mod tests {
              expected well under {:?})",
             delay * 2
         );
+    }
+    #[tokio::test]
+    async fn source_survives_a_missing_socket_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.sock");
+        let source = BollardSource::new(&SocketSpec {
+            runtime: crate::config::Runtime::Podman,
+            path: path.display().to_string(),
+        });
+        assert!(source.list().await.is_err());
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        let serve = async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            while lines
+                .next_line()
+                .await
+                .unwrap()
+                .is_some_and(|line| !line.is_empty())
+            {}
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(source.list(), serve)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap().is_empty());
     }
 }
